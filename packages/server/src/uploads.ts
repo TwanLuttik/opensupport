@@ -1,8 +1,9 @@
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { ServerConfig } from "./config.js";
+import { safeEqual } from "./crypto.js";
 import type { Attachment } from "./types.js";
 
 /** Each request carries at most this much. A 50 MB file is ten of these. */
@@ -232,6 +233,7 @@ function readChunk(path: string): Buffer {
   return readFileSync(path);
 }
 
+/** Streams one finished upload. The caller has to authorize the request first. */
 export function serveUpload(config: ServerConfig, pathname: string, res: ServerResponse): boolean {
   if (!pathname.startsWith("/uploads/")) return false;
   const name = basename(pathname);
@@ -265,6 +267,59 @@ export function serveUpload(config: ServerConfig, pathname: string, res: ServerR
     res.end(JSON.stringify({ error: "Not found" }));
   }
   return true;
+}
+
+/** How long a visitor link to one file stays valid. The desk uses its session instead. */
+export const UPLOAD_GRANT_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** `/uploads/<file>?exp=<unix>&sig=<hmac>`. The signature covers the path and the expiry. */
+export function signUploadPath(path: string, secret: string, now = Date.now(), ttlMs = UPLOAD_GRANT_TTL_MS): string {
+  const clean = path.split("?")[0] ?? path;
+  const exp = Math.floor((now + ttlMs) / 1000);
+  const sig = uploadGrantMac(clean, exp, secret);
+  return `${clean}?exp=${exp}&sig=${sig}`;
+}
+
+export function uploadGrantValid(
+  path: string,
+  expRaw: string | null,
+  sig: string | null,
+  secret: string,
+  now = Date.now(),
+): boolean {
+  if (!expRaw || !sig || !/^[0-9]+$/.test(expRaw)) return false;
+  const exp = Number(expRaw);
+  if (!Number.isSafeInteger(exp) || exp * 1000 <= now) return false;
+  return safeEqual(uploadGrantMac(path, exp, secret), sig);
+}
+
+function uploadGrantMac(path: string, exp: number, secret: string): string {
+  return createHmac("sha256", secret).update(`${path}\n${exp}`).digest("base64url");
+}
+
+export function signMessageMedia<T extends { attachments?: Attachment[] }>(message: T, secret: string, now = Date.now()): T {
+  if (!message.attachments?.length) return message;
+  return {
+    ...message,
+    attachments: message.attachments.map((file) => ({
+      ...file,
+      url: file.url.startsWith("/uploads/") ? signUploadPath(file.url, secret, now) : file.url,
+    })),
+  };
+}
+
+export function signConversationMedia<
+  T extends { assigneeAvatarUrl?: string | null; messages?: Array<{ attachments?: Attachment[] }> },
+>(conversation: T, secret: string, now = Date.now()): T {
+  const avatar = conversation.assigneeAvatarUrl;
+  const signedAvatar = avatar && avatar.startsWith("/uploads/") ? signUploadPath(avatar, secret, now) : avatar;
+  const messages = conversation.messages?.map((message) => signMessageMedia(message, secret, now));
+  if (signedAvatar === avatar && !messages) return conversation;
+  return {
+    ...conversation,
+    ...(signedAvatar === avatar ? {} : { assigneeAvatarUrl: signedAvatar }),
+    ...(messages ? { messages } : {}),
+  };
 }
 
 /** Drop leftover part directories left behind by a crash. */

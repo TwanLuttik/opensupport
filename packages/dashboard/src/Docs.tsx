@@ -246,6 +246,7 @@ function ApiDocs() {
             <tr><td><code>POST</code></td><td><code>/api/widget/conversations/:id/read</code></td><td>Marks agent replies as read. The desk sees <strong>Read</strong> on messages up to that moment.</td></tr>
             <tr><td><code>GET</code></td><td><code>/api/widget/conversations/:id</code></td><td>Reads the thread. <code>after</code> returns only newer messages. Used when the socket cannot stay open.</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/widget/conversations/:id/messages</code></td><td>Posts a visitor message. Body: <code>{`{ "body", "attachmentIds?" }`}</code>.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/uploads/:file</code></td><td>File bytes. Widget responses add a short-lived <code>exp</code> and <code>sig</code>. A bare URL is rejected. The current business logo is the only public file.</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/widget/conversations/:id/ai</code></td><td>Asks the model to answer the latest visitor message. Only for AI chats that no person has joined.</td></tr>
           </tbody>
         </table>
@@ -271,7 +272,7 @@ function ApiDocs() {
             <tr><td><code>GET</code></td><td><code>/api/conversations/:id</code></td><td>One conversation plus its transcript. AI messages include <code>actionIds</code> when they asked for page data.</td></tr>
             <tr><td><code>GET</code></td><td><code>/api/conversations/:id/messages?after=</code></td><td>Messages after an ISO timestamp.</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/conversations/:id/messages</code></td><td>Replies as an agent. Body: <code>{`{ "body", "agentName?", "attachmentIds?" }`}</code>.</td></tr>
-            <tr><td><code>POST</code> / <code>PUT</code></td><td><code>/api/conversations/:id/uploads</code></td><td>Chunked upload, then attach the returned id.</td></tr>
+            <tr><td><code>POST</code> / <code>PUT</code></td><td><code>/api/conversations/:id/uploads</code></td><td>Chunked upload, then attach the returned id. Download the file with the same bearer token. The path alone is not public.</td></tr>
             <tr><td><code>PATCH</code></td><td><code>/api/conversations/:id</code></td><td><code>{`{ "status": "open" | "closed" }`}</code>, and optional visitor name or email.</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/conversations/:id/read</code></td><td>Clears the agent unread counter and marks visitor messages as read.</td></tr>
             <tr><td><code>GET</code></td><td><code>/api/dashboard/live</code></td><td>Desk websocket. Pushes the same events, and accepts <code>{`{ "type": "typing", "conversationId", "typing" }`}</code>.</td></tr>

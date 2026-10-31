@@ -329,11 +329,22 @@ test("widget flow and token API", async () => {
     });
     assert.equal(withFile.status, 201);
     const saved = (await withFile.json()) as { message: { attachments: Array<{ url: string }> } };
-    assert.equal(saved.message.attachments[0]?.url, attachment.url);
-    const downloaded = await fetch(`${base}${attachment.url}`);
+    const signed = saved.message.attachments[0]?.url ?? "";
+    assert.match(signed, new RegExp(`^${attachment.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\?exp=\\d+&sig=`));
+    const anonymous = await fetch(`${base}${attachment.url}`);
+    assert.equal(anonymous.status, 401);
+    const withVisitor = await fetch(`${base}${attachment.url}`, {
+      headers: { "x-visitor-token": session.visitorToken },
+    });
+    assert.equal(withVisitor.status, 401);
+    const downloaded = await fetch(`${base}${signed}`);
     assert.equal(downloaded.status, 200);
     assert.equal(downloaded.headers.get("content-type"), "image/png");
     assert.equal(Buffer.from(await downloaded.arrayBuffer()).equals(png), true);
+    const tampered = await fetch(`${base}${signed}x`);
+    assert.equal(tampered.status, 401);
+    const asAgent = await fetch(`${base}${attachment.url}`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(asAgent.status, 200);
 
     const closed = await fetch(`${base}/api/conversations/${session.conversation.id}`, {
       method: "PATCH",
@@ -758,7 +769,9 @@ test("a configured form is required, then an agent can assign the ticket", async
     assert.equal(avatar.status, 200);
     const photo = ((await avatar.json()) as { account: { avatarUrl: string } }).account.avatarUrl;
     assert.match(photo, /^\/uploads\/.+\.png$/);
-    const picture = await fetch(`${base}${photo}`);
+    const hiddenPhoto = await fetch(`${base}${photo}`);
+    assert.equal(hiddenPhoto.status, 401);
+    const picture = await fetch(`${base}${photo}`, { headers: { cookie: cookie! } });
     assert.equal(picture.status, 200);
 
     const again = await fetch(`${base}/api/conversations/${session.conversation.id}/assign`, {
@@ -779,13 +792,21 @@ test("a configured form is required, then an agent can assign the ticket", async
     const mark = ((await logo.json()) as { logoUrl: string }).logoUrl;
     const widgetConfig = (await (await fetch(`${base}/api/widget/config`)).json()) as { logoUrl: string | null };
     assert.equal(widgetConfig.logoUrl, mark);
+    const publicLogo = await fetch(`${base}${mark}`);
+    assert.equal(publicLogo.status, 200);
+    const removedLogo = await fetch(`${base}/api/dashboard/logo`, { method: "DELETE", headers: { cookie: cookie! } });
+    assert.equal(removedLogo.status, 200);
+    const retiredLogo = await fetch(`${base}${mark}`);
+    assert.equal(retiredLogo.status, 401);
 
     const seen = await fetch(`${base}/api/widget/conversations/${session.conversation.id}`, {
       headers: { "x-visitor-token": session.visitorToken },
     });
     const thread = (await seen.json()) as { conversation: { assigneeName: string; assigneeAvatarUrl: string | null }; messages: Array<{ body: string }> };
     assert.equal(thread.conversation.assigneeName, "Samuel");
-    assert.equal(thread.conversation.assigneeAvatarUrl, photo);
+    assert.match(thread.conversation.assigneeAvatarUrl ?? "", new RegExp(`^${photo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\?exp=\\d+&sig=`));
+    const avatarView = await fetch(`${base}${thread.conversation.assigneeAvatarUrl}`);
+    assert.equal(avatarView.status, 200);
     assert.equal(thread.messages.at(-1)?.body, "Samuel joined the conversation");
   } finally {
     await app.close();

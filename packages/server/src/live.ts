@@ -41,12 +41,12 @@ export class LiveHub {
     };
   }
 
-  publish(event: LiveEvent): void {
-    const payload = JSON.stringify(event);
+  publish(event: LiveEvent, present: (event: LiveEvent, kind: Client["kind"]) => LiveEvent = (body) => body): void {
     const conversationId = "conversation" in event ? event.conversation.id : event.conversationId;
     for (const client of this.clients) {
       if (client.kind === "visitor" && client.conversationId !== conversationId) continue;
       if (event.type === "typing" && client.kind === event.role) continue;
+      const payload = JSON.stringify(present(event, client.kind));
       try {
         client.socket.send(payload);
       } catch {

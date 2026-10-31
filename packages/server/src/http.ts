@@ -10,8 +10,8 @@ import { OPENAI_SECRET_KEY, buildAiMessages, isOpenAiModel, normalizeAiActions, 
 import { SlidingWindow, clientAddress } from "./ratelimit.js";
 import { aiActionSchema, hoursSchema, isOpenNow, normalizeWidget, settingsSchema, toSettingsView, widgetSchema } from "./settings.js";
 import { DASHBOARD_PAGES, dashboardFile, dashboardMissingHtml } from "./dashboard.js";
-import type { Account, Attachment, ServerSettings, WebhookEndpoint, WebhookEvent } from "./types.js";
-import { prepareImageUpload, prepareUpload, readBody, serveUpload, UploadStore, UPLOAD_CHUNK_BYTES } from "./uploads.js";
+import type { Account, Attachment, Message, ServerSettings, WebhookEndpoint, WebhookEvent } from "./types.js";
+import { prepareImageUpload, prepareUpload, readBody, serveUpload, signConversationMedia, signMessageMedia, UploadStore, uploadGrantValid, UPLOAD_CHUNK_BYTES } from "./uploads.js";
 import { acceptWebSocket, LiveHub, type LiveEvent } from "./live.js";
 import type { WebSocket } from "ws";
 
@@ -292,16 +292,18 @@ export function createApp(config: ServerConfig): SupportApp {
     return account;
   }
 
-  function requireDashboard(req: IncomingMessage, res: ServerResponse): boolean {
-    const account = sessionAccount(req);
-    if (account) {
-      store.touchAccount(account.id);
-      return true;
-    }
+  function dashboardAuthorized(req: IncomingMessage): boolean {
+    if (sessionAccount(req)) return true;
     const session = readCookie(req, SESSION_COOKIE);
     if (session && store.dashboardSessionValid(session)) return true;
     const presented = presentedAdminKey(req);
-    if (presented && keysMatch(presented, adminKey)) return true;
+    return Boolean(presented && keysMatch(presented, adminKey));
+  }
+
+  function requireDashboard(req: IncomingMessage, res: ServerResponse): boolean {
+    const account = sessionAccount(req);
+    if (account) store.touchAccount(account.id);
+    if (dashboardAuthorized(req)) return true;
     send(res, 401, { error: "Sign in required" });
     return false;
   }
@@ -371,8 +373,48 @@ export function createApp(config: ServerConfig): SupportApp {
     };
   }
 
+  let uploadKey: string | undefined;
+  function uploadSigningKey(): string {
+    if (uploadKey) return uploadKey;
+    const existing = store.getSecret("upload:signing");
+    if (existing) return (uploadKey = existing);
+    const created = newSecret(32);
+    store.setSecret("upload:signing", created);
+    return (uploadKey = store.getSecret("upload:signing") ?? created);
+  }
+
+  function forVisitorMessage<T extends Message>(message: T): T {
+    return signMessageMedia(message, uploadSigningKey());
+  }
+
+  function forVisitorConversation<T extends { assigneeAvatarUrl?: string | null; messages?: Message[] }>(conversation: T): T {
+    return signConversationMedia(conversation, uploadSigningKey());
+  }
+
+  function signLiveEvent(event: LiveEvent): LiveEvent {
+    if (event.type === "message") {
+      const secret = uploadSigningKey();
+      return {
+        type: "message",
+        conversation: signConversationMedia(event.conversation, secret),
+        message: signMessageMedia(event.message, secret),
+      };
+    }
+    if (event.type === "conversation") {
+      return { type: "conversation", conversation: signConversationMedia(event.conversation, uploadSigningKey()) };
+    }
+    return event;
+  }
+
   function publish(event: LiveEvent): void {
-    live.publish(event);
+    live.publish(event, (body, kind) => (kind === "visitor" ? signLiveEvent(body) : body));
+  }
+
+  function canReadUpload(req: IncomingMessage, res: ServerResponse, path: string, query: URLSearchParams): boolean {
+    if (currentSettings().widget.logoUrl === path) return true;
+    if (dashboardAuthorized(req)) return true;
+    if (requireApiToken(req, res, false)) return true;
+    return uploadGrantValid(path, query.get("exp"), query.get("sig"), uploadSigningKey());
   }
 
   function publishConversation(id: string): void {
@@ -649,10 +691,11 @@ export function createApp(config: ServerConfig): SupportApp {
         if (offline) store.updateConversation(created.conversation.id, { status: "closed" });
         emit("conversation.created", created.conversation.id, messages[0]?.id);
         publishConversation(created.conversation.id);
+        const createdConversation = store.getConversation(created.conversation.id);
         send(res, 201, {
-          conversation: store.getConversation(created.conversation.id),
+          conversation: createdConversation ? forVisitorConversation(createdConversation) : createdConversation,
           visitorToken: created.visitorToken,
-          messages,
+          messages: messages.map((message) => forVisitorMessage(message)),
         });
         return;
       }
@@ -676,7 +719,7 @@ export function createApp(config: ServerConfig): SupportApp {
           });
           emit("message.created", conversation.id, message.id);
           publishMessage(conversation.id, message.id);
-          send(res, 201, { message });
+          send(res, 201, { message: forVisitorMessage(message) });
         } catch (error) {
           const message = error instanceof Error ? error.message : "Unable to post message";
           const status = typeof error === "object" && error && "statusCode" in error ? Number((error as { statusCode: number }).statusCode) : 400;
@@ -754,7 +797,7 @@ export function createApp(config: ServerConfig): SupportApp {
             completionTokens: reply.completionTokens ?? 0,
           });
           publishMessage(conversation.id, message.id);
-          send(res, 201, { message });
+          send(res, 201, { message: forVisitorMessage(message) });
         } catch (error) {
           const message = error instanceof Error ? error.message : "The AI agent could not reply";
           const status = typeof error === "object" && error && "statusCode" in error ? Number((error as { statusCode: number }).statusCode) : 502;
@@ -774,7 +817,7 @@ export function createApp(config: ServerConfig): SupportApp {
         const notice = thread?.messages.at(-1);
         if (ended && notice && notice.id !== before) publishMessage(ended.id, notice.id);
         else if (ended) publishConversation(ended.id);
-        send(res, 200, { conversation: thread });
+        send(res, 200, { conversation: thread ? forVisitorConversation(thread) : thread });
         return;
       }
 
@@ -790,7 +833,7 @@ export function createApp(config: ServerConfig): SupportApp {
           }),
         );
         const updated = store.rateConversation(conversation.id, body.rating, body.comment);
-        send(res, 200, { conversation: updated });
+        send(res, 200, { conversation: forVisitorConversation(updated) });
         return;
       }
 
@@ -856,8 +899,8 @@ export function createApp(config: ServerConfig): SupportApp {
         if (!conversation) return;
         const after = url.searchParams.get("after") ?? undefined;
         send(res, 200, {
-          conversation,
-          messages: store.listMessages(conversation.id, { after }).messages,
+          conversation: forVisitorConversation(conversation),
+          messages: store.listMessages(conversation.id, { after }).messages.map((message) => forVisitorMessage(message)),
         });
         return;
       }
@@ -883,6 +926,10 @@ export function createApp(config: ServerConfig): SupportApp {
       }
 
       if (path.startsWith("/uploads/") && req.method === "GET") {
+        if (!canReadUpload(req, res, path, url.searchParams)) {
+          send(res, 401, { error: "File is not available" });
+          return;
+        }
         serveUpload(config, path, res);
         return;
       }

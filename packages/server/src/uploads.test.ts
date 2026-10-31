@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { prepareUpload, UploadStore, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_BYTES } from "./uploads.js";
+import { prepareUpload, signMessageMedia, signUploadPath, UploadStore, uploadGrantValid, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_BYTES } from "./uploads.js";
 
 test("a file is stored in 5 MB chunks and assembled on disk", async () => {
   const dir = mkdtempSync(join(tmpdir(), "osb-upload-"));
@@ -43,6 +43,25 @@ test("files over 50 MB and unknown types are refused before any bytes are stored
   assert.throws(() => prepareUpload("big.zip", "application/zip", UPLOAD_MAX_BYTES + 1), /50 MB/);
   assert.throws(() => prepareUpload("script.exe", "application/octet-stream", 10), /Unsupported file type/);
   assert.throws(() => prepareUpload("notes.txt", "image/png", 10), /does not match/);
+});
+
+test("a signed upload URL expires and does not open a different file", () => {
+  const now = 1_700_000_000_000;
+  const url = signUploadPath("/uploads/abc.png", "secret", now, 60_000);
+  const params = new URL(url, "http://desk.local").searchParams;
+  assert.equal(uploadGrantValid("/uploads/abc.png", params.get("exp"), params.get("sig"), "secret", now), true);
+  assert.equal(uploadGrantValid("/uploads/other.png", params.get("exp"), params.get("sig"), "secret", now), false);
+  assert.equal(uploadGrantValid("/uploads/abc.png", params.get("exp"), `${params.get("sig")}x`, "secret", now), false);
+  const expired = signUploadPath("/uploads/abc.png", "secret", now, 0);
+  const old = new URL(expired, "http://desk.local").searchParams;
+  assert.equal(uploadGrantValid("/uploads/abc.png", old.get("exp"), old.get("sig"), "secret", now), false);
+
+  const message = signMessageMedia(
+    { attachments: [{ id: "abc", name: "a.png", mimeType: "image/png", size: 4, url: "/uploads/abc.png" }] },
+    "secret",
+    now,
+  );
+  assert.match(message.attachments[0]!.url, /^\/uploads\/abc\.png\?exp=\d+&sig=/);
 });
 
 test("a chunk for another conversation is not accepted", async () => {

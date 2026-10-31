@@ -249,7 +249,7 @@ const support = new OpenSupport({
             [
               "uploadFile(conversationId, { name, type?, bytes })",
               "Attachment",
-              "Uploads one file in 5 MB chunks, up to 50 MB. Empty files throw. Returns an attachment id.",
+              "Uploads one file in 5 MB chunks, up to 50 MB. Empty files throw. Returns an attachment id. Download it with the same bearer token. The URL is not public.",
             ],
             [
               "sendMessage(conversationId, { body, agentName?, attachmentIds? })",
@@ -379,7 +379,7 @@ pnpm dev:server`,
             ["PORT", "8787", "Listen port. Railway sets this"],
             ["HOST", "0.0.0.0", "Listen host"],
             ["DATABASE_PATH", "./data/support.db", "SQLite file"],
-            ["UPLOAD_DIR", "./data/uploads", "Attachments, 5 MB chunks, 50 MB max"],
+            ["UPLOAD_DIR", "./data/uploads", "Private attachments, 5 MB chunks, 50 MB max. The logo is the only public file"],
             ["CORS_ORIGIN", "*", "Embed origins, or a comma-separated list"],
             ["ADMIN_KEY", "printed once", "Recovery key. Set it so it stays stable"],
             ["WIDGET_TITLE", "Support", "Bubble title until the desk saves appearance"],
