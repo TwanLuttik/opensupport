@@ -18,9 +18,10 @@ This repo uses [pnpm](https://pnpm.io). Enable it once with `corepack enable`, t
 
 ```bash
 pnpm install
-pnpm --filter @open-support/dashboard build
 pnpm dev:server
 ```
+
+`pnpm dev:server` builds the dashboard, then starts the server. `pnpm start` does the same and then runs the compiled server. The copied inbox at `packages/server/dashboard` is a build output and is not committed.
 
 The server listens on `http://localhost:8787`. The public site is a separate package: `pnpm dev:site` serves it at `http://localhost:5175`. It is not built or started with the server.
 
@@ -68,7 +69,7 @@ Without the volume, conversations, uploads, and sessions disappear on the next d
 
 ## Dashboard
 
-The inbox is a Vite + React app in `packages/dashboard`. `pnpm build` compiles it to `packages/dashboard/dist`, and the server serves that folder at `/`, `/inbox`, and `/dashboard`. While changing the UI, run `pnpm dev:dashboard` and open `http://localhost:5174`. It proxies `/api` to the server on port 8787.
+The inbox is a Vite + React app in `packages/dashboard`. Starting the server builds it to `packages/dashboard/dist`, and the server serves that folder at `/`, `/inbox`, and `/dashboard`. The server build also copies it to `packages/server/dashboard` so a published server package can serve the inbox without the rest of this repo. That copy is gitignored. While changing the UI, run `pnpm dev:dashboard` and open `http://localhost:5174`. It proxies `/api` to the server on port 8787.
 
 Open `http://localhost:8787/`. The first visit asks you to create an admin account with an email and password. That admin can add more accounts from the **Accounts** tab. Agents can use the inbox. Admins can also change settings and mint API tokens.
 
