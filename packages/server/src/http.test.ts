@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1045,6 +1045,71 @@ test("outside open hours a visitor leaves an email ticket instead of a live chat
     assert.equal(((await reopened.json()) as { conversation: { resolvedAt: string | null } }).conversation.resolvedAt, null);
   } finally {
     await app.close();
+  }
+});
+
+test("an offline ticket notification includes the visitor message, not only the greeting", async () => {
+  const events: Array<{ type: string; body?: string; role?: string }> = [];
+  const hook = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
+        type: string;
+        data: { message?: { body?: string; role?: string } };
+      };
+      events.push({ type: payload.type, body: payload.data.message?.body, role: payload.data.message?.role });
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  const hookPort = await listen(hook);
+  const { app, base } = await start();
+  try {
+    const login = await fetch(`${base}/api/dashboard/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ adminKey: "admin-test-key" }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0];
+    const saved = await fetch(`${base}/api/dashboard/webhooks`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: cookie! },
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${hookPort}/hook`,
+        events: ["conversation.created", "message.created"],
+      }),
+    });
+    assert.equal(saved.status, 201);
+    const closed = Array.from({ length: 7 }, () => ({ open: null, close: null }));
+    const hours = await fetch(`${base}/api/dashboard/hours`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", cookie: cookie! },
+      body: JSON.stringify({ enabled: true, timezone: "UTC", days: closed, closedMessage: "Leave your email." }),
+    });
+    assert.equal(hours.status, 200);
+    const ticket = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ visitorEmail: "ada@example.com", message: "The export failed" }),
+    });
+    assert.equal(ticket.status, 201);
+    const deadline = Date.now() + 2000;
+    const ready = () =>
+      events.some((event) => event.type === "conversation.created" && event.body === "The export failed") &&
+      events.some((event) => event.type === "message.created" && event.body === "The export failed");
+    while (Date.now() < deadline && !ready()) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const created = events.find((event) => event.type === "conversation.created");
+    assert.equal(created?.body, "The export failed");
+    assert.equal(created?.role, "visitor");
+    assert.equal(created?.body === "Hi! How can we help?", false);
+    const visitorMessage = events.find((event) => event.type === "message.created" && event.body === "The export failed");
+    assert.equal(visitorMessage?.role, "visitor");
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve, reject) => hook.close((error) => (error ? reject(error) : resolve())));
   }
 });
 

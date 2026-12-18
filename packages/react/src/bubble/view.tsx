@@ -25,6 +25,8 @@ export interface BubbleViewProps {
   subtitle: string;
   started: boolean;
   closed: boolean;
+  /** Offline ticket: keep the thread visible, but the server will not take another visitor message. */
+  watchOnly: boolean;
   ending: boolean;
   showForm: boolean;
   isLive: boolean;
@@ -92,7 +94,7 @@ export interface BubbleViewProps {
 export function BubbleView(props: BubbleViewProps) {
   const {
     rootRef, listRef, inputRef, titleId, className, rootStyle, open, panelMounted, dragOver,
-    config, logoUrl, agentPhoto, ended, peopleHere, subtitle, started, closed, ending,
+    config, logoUrl, agentPhoto, ended, peopleHere, subtitle, started, closed, watchOnly, ending,
     showForm, isLive, formValues, setFormValues, formError, error, starting, ready, aiOffered,
     offlineEmail, setOfflineEmail, draft, setDraft, offlineSent, leaveMessage, setLeaveMessage,
     sessionLost, messages, assigneeName, agentName, agentReadAt, serverUrl, withAi, actions,
@@ -154,7 +156,7 @@ export function BubbleView(props: BubbleViewProps) {
               </div>
             </div>
             <div className="osb-header-actions">
-              {started && !closed ? (
+              {started && !closed && !watchOnly ? (
                 <button
                   type="button"
                   className="osb-end"
@@ -478,7 +480,7 @@ export function BubbleView(props: BubbleViewProps) {
               </div>
             ) : null}
           </div>
-          {started && !closed ? (
+          {started && !closed && !watchOnly ? (
             <form className="osb-composer" onSubmit={onSubmit}>
               {pendingFile || uploadProgress !== null ? (
                 <div className="osb-upload">
