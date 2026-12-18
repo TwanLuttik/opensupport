@@ -16,6 +16,7 @@ import { capturePage } from "./screenshot.js";
 import { BubbleView } from "./bubble/view.js";
 import { absoluteUrl, bubbleColors, currentLocation, mix, nextBasePath, playBoop } from "./bubble/parts.js";
 import { mergeMessages } from "./bubble/messages.js";
+import { visitorEmailForStart } from "./offline.js";
 import {
   clearStoredSession,
   createClient,
@@ -106,7 +107,7 @@ export function SupportBubble({
   const [ratingNote, setRatingNote] = useState("");
   const [ratingBusy, setRatingBusy] = useState(false);
   const [offlineEmail, setOfflineEmail] = useState(visitor?.email ?? "");
-  const [offlineSent, setOfflineSent] = useState(false);
+  const [offlineTicket, setOfflineTicket] = useState(false);
   const [leaveMessage, setLeaveMessage] = useState(false);
   const [hasSession, setHasSession] = useState(false);
   const [withAi, setWithAi] = useState(false);
@@ -209,6 +210,7 @@ export function SupportBubble({
   }, [client, open]);
 
   const applyConversation = useCallback((conversation: SupportConversation) => {
+    setOfflineTicket(conversation.metadata?.offline === "true");
     setClosed(conversation.status === "closed");
     setAgentName(conversation.agentName);
     setAssigneeName(conversation.assigneeName ?? null);
@@ -270,6 +272,7 @@ export function SupportBubble({
     setConversationId(null);
     setMessages([]);
     setClosed(false);
+    setOfflineTicket(false);
     setConfirmEnd(false);
     setReady(true);
     clearStoredSession(serverUrl);
@@ -302,7 +305,7 @@ export function SupportBubble({
     if (
       !hasSession ||
       !session ||
-      closed ||
+      (closed && !offlineTicket) ||
       typeof window === "undefined" ||
       typeof WebSocket === "undefined"
     ) {
@@ -361,12 +364,13 @@ export function SupportBubble({
     closed,
     conversationId,
     hasSession,
+    offlineTicket,
     noteAgents,
     serverUrl,
   ]);
 
   useEffect(() => {
-    if (!hasSession || closed || live !== "polling") return;
+    if (!hasSession || (closed && !offlineTicket) || live !== "polling") return;
     const timer = window.setInterval(() => {
       const session = sessionRef.current;
       if (!session) return;
@@ -389,6 +393,7 @@ export function SupportBubble({
     closed,
     hasSession,
     live,
+    offlineTicket,
     messages,
     noteAgents,
     pollIntervalMs,
@@ -410,7 +415,7 @@ export function SupportBubble({
   }, [messages, open, peerTyping]);
 
   useEffect(() => {
-    if (!open || !hasSession || closed) return;
+    if (!open || !hasSession || (closed && !offlineTicket)) return;
     const session = sessionRef.current;
     if (!session || !messages.some((message) => message.role === "agent"))
       return;
@@ -418,7 +423,7 @@ export function SupportBubble({
       client.markRead(session).catch(() => undefined);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [client, closed, hasSession, messages, open]);
+  }, [client, closed, hasSession, messages, offlineTicket, open]);
 
   useEffect(() => {
     if (!open || !hasSession || closed || sending) {
@@ -460,6 +465,7 @@ export function SupportBubble({
     setAssigneeName(null);
     setAssigneeAvatar(null);
     setClosed(false);
+    setOfflineTicket(false);
     setConfirmEnd(false);
     setShowArchive(false);
     setRating(null);
@@ -517,7 +523,7 @@ export function SupportBubble({
       const topic = topicId ?? (needsForm ? formValues.topic : undefined);
       const away = !isLive && handler !== "ai";
       if (away) {
-        const email = (offlineEmail || visitor?.email || "").trim();
+        const email = visitorEmailForStart(true, offlineEmail, visitor?.email) ?? "";
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
           setFormError("Email is required so we can reply.");
           setStarting(false);
@@ -531,7 +537,7 @@ export function SupportBubble({
       }
       const started = await client.start({
         visitorName: visitor?.name,
-        visitorEmail: away ? offlineEmail.trim() : visitor?.email,
+        visitorEmail: visitorEmailForStart(away, offlineEmail, visitor?.email),
         identifier: identifier?.trim() || undefined,
         metadata: visitor?.metadata,
         fields,
@@ -552,13 +558,7 @@ export function SupportBubble({
       applyConversation(started.conversation);
       setConversationId(started.conversation.id);
       setWithAi(handler === "ai" && !away);
-      if (away) {
-        setOfflineSent(true);
-        setClosed(false);
-        setHasSession(false);
-        sessionRef.current = null;
-        clearStoredSession(serverUrl);
-      }
+      if (away) setDraft("");
       setReady(true);
     } catch (err) {
       setError(
@@ -784,23 +784,24 @@ export function SupportBubble({
   } as CSSProperties;
   const logoUrl = config.logoUrl ? absoluteUrl(serverUrl, config.logoUrl) : "";
   const started = hasSession;
-  const waiting = started && !closed && !assigneeName && !withAi;
-  const showTranscript = started && !closed;
+  const paused = closed && !offlineTicket;
+  const waiting = started && !paused && !assigneeName && !withAi;
+  const showTranscript = started && !paused;
   const aiLabel = config.ai?.agentName?.trim() || agentName || "AI assistant";
   const isLive = !config.officeHours?.enabled || config.officeHours.open;
   const peopleHere = staffOnline && isLive;
-  const ended = closed && !rating;
+  const ended = paused && !rating;
   const activeAgent = !ended && assigneeName ? assigneeName : null;
   const agentPhoto = activeAgent && assigneeAvatar ? absoluteUrl(serverUrl, assigneeAvatar) : "";
   const subtitle = ended
     ? "This conversation has ended"
     : activeAgent
       ? `${activeAgent} joined the conversation`
-      : withAi && !closed
+      : withAi && !paused
         ? `${aiLabel} is answering`
         : waiting
           ? config.waitingMessage
-          : agentName && !closed
+          : agentName && !paused
             ? `${agentName} is handling this`
             : peopleHere
               ? "We're online"
@@ -828,7 +829,8 @@ export function SupportBubble({
       peopleHere={peopleHere}
       subtitle={subtitle}
       started={started}
-      closed={closed}
+      closed={paused}
+      watchOnly={offlineTicket && closed}
       ending={ending}
       showForm={showForm}
       isLive={isLive}
@@ -843,7 +845,7 @@ export function SupportBubble({
       setOfflineEmail={setOfflineEmail}
       draft={draft}
       setDraft={setDraft}
-      offlineSent={offlineSent}
+      offlineSent={false}
       leaveMessage={leaveMessage}
       setLeaveMessage={setLeaveMessage}
       sessionLost={sessionLost}

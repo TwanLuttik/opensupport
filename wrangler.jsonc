@@ -8,5 +8,8 @@
   "assets": {
     "directory": "./packages/site/dist",
     "not_found_handling": "404-page"
-  }
+  },
+  // Pull requests run `wrangler preview`. That command requires this block.
+  // Leave it empty: assets and compatibility stay at the top level.
+  "previews": {}
 }

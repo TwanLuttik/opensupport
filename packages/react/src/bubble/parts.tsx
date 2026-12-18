@@ -324,7 +324,6 @@ export function OfflineForm({
         <input
           id="osb-offline-email"
           type="email"
-          required
           value={email}
           onChange={(event) => onEmail(event.target.value)}
         />

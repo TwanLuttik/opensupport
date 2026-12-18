@@ -653,13 +653,14 @@ export function createApp(config: ServerConfig): SupportApp {
             }),
           );
         }
+        let offlineMessageId: string | undefined;
         if (offline && body.message) {
-          messages.push(
-            store.addMessage(created.conversation.id, {
-              role: "visitor",
-              body: body.message,
-            }),
-          );
+          const offlineMessage = store.addMessage(created.conversation.id, {
+            role: "visitor",
+            body: body.message,
+          });
+          messages.push(offlineMessage);
+          offlineMessageId = offlineMessage.id;
         }
         if (widget.formEnabled) {
           const summary = widget.formFields
@@ -689,7 +690,8 @@ export function createApp(config: ServerConfig): SupportApp {
           }),
         );
         if (offline) store.updateConversation(created.conversation.id, { status: "closed" });
-        emit("conversation.created", created.conversation.id, messages[0]?.id);
+        emit("conversation.created", created.conversation.id, offlineMessageId ?? messages[0]?.id);
+        if (offlineMessageId) emit("message.created", created.conversation.id, offlineMessageId);
         publishConversation(created.conversation.id);
         const createdConversation = store.getConversation(created.conversation.id);
         send(res, 201, {
