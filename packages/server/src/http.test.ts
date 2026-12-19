@@ -663,6 +663,73 @@ test("accounts sign in and only an admin can create them", async () => {
   }
 });
 
+test("an admin-key session can open reviews with the cookie alone", async () => {
+  const { app, base } = await start();
+  try {
+    const anon = await fetch(`${base}/api/dashboard/reviews`);
+    assert.equal(anon.status, 401);
+
+    const login = await fetch(`${base}/api/dashboard/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ adminKey: "admin-test-key" }),
+    });
+    assert.equal(login.status, 201);
+    const cookie = login.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(cookie);
+    const reviews = await fetch(`${base}/api/dashboard/reviews`, { headers: { cookie } });
+    assert.equal(reviews.status, 200);
+
+    const setup = await fetch(`${base}/api/dashboard/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "ada@example.com", name: "Ada", password: "correct horse" }),
+    });
+    assert.equal(setup.status, 201);
+    const adminCookie = setup.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(adminCookie);
+
+    const second = await fetch(`${base}/api/dashboard/accounts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({ email: "bea@example.com", name: "Bea", password: "second-admin", role: "admin" }),
+    });
+    assert.equal(second.status, 201);
+    const bea = (await second.json()) as { account: { id: string } };
+
+    const agent = await fetch(`${base}/api/dashboard/accounts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({ email: "sam@example.com", name: "Sam", password: "agent-password", role: "agent" }),
+    });
+    assert.equal(agent.status, 201);
+
+    const agentLogin = await fetch(`${base}/api/dashboard/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "sam@example.com", password: "agent-password" }),
+    });
+    assert.equal(agentLogin.status, 201);
+    const agentCookie = agentLogin.headers.get("set-cookie")?.split(";")[0];
+    const agentReviews = await fetch(`${base}/api/dashboard/reviews`, { headers: { cookie: agentCookie! } });
+    assert.equal(agentReviews.status, 403);
+
+    const beaLogin = await fetch(`${base}/api/dashboard/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "bea@example.com", password: "second-admin" }),
+    });
+    assert.equal(beaLogin.status, 201);
+    const beaCookie = beaLogin.headers.get("set-cookie")?.split(";")[0];
+    // The disable endpoint also deletes sessions. Leave this one in place so a disabled admin is not mistaken for an admin-key session.
+    app.store.db.prepare("UPDATE accounts SET disabled_at = ? WHERE id = ?").run(new Date().toISOString(), bea.account.id);
+    const disabledReviews = await fetch(`${base}/api/dashboard/reviews`, { headers: { cookie: beaCookie! } });
+    assert.equal(disabledReviews.status, 403);
+  } finally {
+    await app.close();
+  }
+});
+
 test("a configured form is required, then an agent can assign the ticket", async () => {
   const { app, base } = await start();
   try {
