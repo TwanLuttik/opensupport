@@ -24,9 +24,15 @@ export interface DeliveryDeps {
   now?: () => Date;
   /** Public origin of this desk, such as https://support.example.com. No trailing slash. */
   dashboardOrigin?: string;
+  /** Called for each message a Telegram reply just stored, including a claim line. */
+  onPosted?: (message: Message) => void;
 }
 
 const TELEGRAM_OFFSET_KEY = "telegram:offset";
+/** Update ids already stored, still waiting behind an update we could not route. */
+const TELEGRAM_HANDLED_KEY = "telegram:handled";
+/** One getUpdates per store. A slow poll must not overlap the next one on the same offset. */
+const telegramPolls = new WeakSet<SupportStore>();
 
 export async function deliverEvent(
   store: SupportStore,
@@ -153,32 +159,119 @@ interface TelegramUpdate {
   };
 }
 
-/** Pulls Telegram replies and posts them into the conversation id mentioned in the quoted message. */
-export async function pollTelegram(store: SupportStore, settings: ServerSettings, deps: DeliveryDeps = {}): Promise<number> {
-  if (!settings.telegram.enabled || !settings.telegram.botToken || !settings.telegram.chatId) return 0;
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const offset = Number(store.getSecret(TELEGRAM_OFFSET_KEY) ?? "0");
-  const response = await fetchImpl(
-    `https://api.telegram.org/bot${settings.telegram.botToken}/getUpdates?timeout=0&offset=${offset}`,
-  );
-  if (!response.ok) return 0;
-  const payload = (await response.json()) as { ok?: boolean; result?: TelegramUpdate[] };
-  if (!payload.ok || !payload.result) return 0;
-  let handled = 0;
-  let nextOffset = offset;
-  for (const update of payload.result) {
-    nextOffset = update.update_id + 1;
-    const text = update.message?.text?.trim();
-    const chatId = update.message?.chat?.id != null ? String(update.message.chat.id) : "";
-    if (!text || chatId !== settings.telegram.chatId || text.startsWith("/")) continue;
-    const quoted = update.message?.reply_to_message?.text ?? "";
-    const match = quoted.match(/cnv_[a-f0-9]+/);
-    const conversationId = match?.[0];
-    const conversation = conversationId ? store.getConversation(conversationId) : null;
-    if (!conversation || (!conversation.assigneeId && !conversation.assigneeName)) continue;
-    store.addMessage(conversationId!, { role: "agent", body: text, agentName: "Telegram" });
-    handled += 1;
+type TelegramDecision = "ignore" | "defer" | "post";
+
+/**
+ * Commands, other chats, and updates with no text are permanently ignorable.
+ * A message in this chat that does not quote a known cnv_ id is left unacked.
+ */
+function classifyTelegramUpdate(
+  update: TelegramUpdate,
+  settings: ServerSettings,
+  store: SupportStore,
+): { decision: TelegramDecision; text?: string; conversationId?: string } {
+  const text = update.message?.text?.trim();
+  const chatId = update.message?.chat?.id != null ? String(update.message.chat.id) : "";
+  if (!text || chatId !== settings.telegram.chatId || text.startsWith("/")) return { decision: "ignore" };
+  const quoted = update.message?.reply_to_message?.text ?? "";
+  const conversationId = quoted.match(/cnv_[a-f0-9]+/)?.[0];
+  if (!conversationId || !store.getConversation(conversationId)) return { decision: "defer" };
+  return { decision: "post", text, conversationId };
+}
+
+function readHandledUpdates(store: SupportStore): Set<number> {
+  const raw = store.getSecret(TELEGRAM_HANDLED_KEY);
+  if (!raw) return new Set();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is number => Number.isInteger(id)));
+  } catch {
+    return new Set();
   }
-  if (payload.result.length > 0) store.setSecret(TELEGRAM_OFFSET_KEY, String(nextOffset));
-  return handled;
+}
+
+function writeHandledUpdates(store: SupportStore, ids: Set<number>, offset: number): void {
+  const pending = [...ids].filter((id) => id >= offset).sort((left, right) => left - right);
+  if (pending.length === 0) store.deleteSecret(TELEGRAM_HANDLED_KEY);
+  else store.setSecret(TELEGRAM_HANDLED_KEY, JSON.stringify(pending));
+}
+
+function reportPosted(message: Message, onPosted?: (message: Message) => void): void {
+  try {
+    onPosted?.(message);
+  } catch (error) {
+    console.error("[open-support] telegram reply fan-out failed", error);
+  }
+}
+
+/** Claims an unassigned ticket, then stores the reply. Both new messages are reported. */
+function postTelegramReply(
+  store: SupportStore,
+  conversationId: string,
+  text: string,
+  onPosted?: (message: Message) => void,
+): boolean {
+  const conversation = store.getConversation(conversationId);
+  if (!conversation) return false;
+  if (!conversation.assigneeId && !conversation.assigneeName) {
+    const before = new Set(store.listMessages(conversationId).messages.map((message) => message.id));
+    if (!store.assignConversation(conversationId, { id: null, name: "Telegram" })) return false;
+    for (const message of store.listMessages(conversationId).messages) {
+      if (!before.has(message.id)) reportPosted(message, onPosted);
+    }
+  }
+  reportPosted(store.addMessage(conversationId, { role: "agent", body: text, agentName: "Telegram" }), onPosted);
+  return true;
+}
+
+/**
+ * Pulls Telegram replies into the conversation quoted in the message.
+ * The offset moves only past handled replies and permanently ignorable updates.
+ * A plain message in the bot chat stays unacked so a later reply is not dropped.
+ */
+export async function pollTelegram(store: SupportStore, settings: ServerSettings, deps: DeliveryDeps = {}): Promise<number> {
+  if (telegramPolls.has(store)) return 0;
+  telegramPolls.add(store);
+  try {
+    if (!settings.telegram.enabled || !settings.telegram.botToken || !settings.telegram.chatId) return 0;
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    const storedOffset = Number(store.getSecret(TELEGRAM_OFFSET_KEY) ?? "0");
+    const offset = Number.isFinite(storedOffset) && storedOffset > 0 ? storedOffset : 0;
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${settings.telegram.botToken}/getUpdates?timeout=0&offset=${offset}`,
+    );
+    if (!response.ok) return 0;
+    const payload = (await response.json()) as { ok?: boolean; result?: TelegramUpdate[] };
+    if (!payload.ok || !payload.result) return 0;
+
+    const acked = readHandledUpdates(store);
+    let handled = 0;
+    for (const update of payload.result) {
+      if (!Number.isInteger(update.update_id) || update.update_id < offset || acked.has(update.update_id)) continue;
+      const { decision, text, conversationId } = classifyTelegramUpdate(update, settings, store);
+      if (decision !== "post" || !text || !conversationId) continue;
+      if (!postTelegramReply(store, conversationId, text, deps.onPosted)) continue;
+      acked.add(update.update_id);
+      handled += 1;
+    }
+
+    const sorted = [...payload.result].sort((left, right) => left.update_id - right.update_id);
+    let next = offset;
+    let started = false;
+    for (const update of sorted) {
+      if (!Number.isInteger(update.update_id) || update.update_id < next) continue;
+      if (started && update.update_id !== next) break;
+      if (!started && offset > 0 && update.update_id > offset) break;
+      if (!acked.has(update.update_id) && classifyTelegramUpdate(update, settings, store).decision !== "ignore") break;
+      next = update.update_id + 1;
+      started = true;
+      acked.delete(update.update_id);
+    }
+    if (next !== offset) store.setSecret(TELEGRAM_OFFSET_KEY, String(next));
+    writeHandledUpdates(store, acked, next);
+    return handled;
+  } finally {
+    telegramPolls.delete(store);
+  }
 }

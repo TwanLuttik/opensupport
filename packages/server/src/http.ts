@@ -524,8 +524,15 @@ export function createApp(config: ServerConfig): SupportApp {
     return true;
   }
 
+  /** Pushes the reply onto the live hub. Agent text also fires message.created. */
+  function fanOutAgentMessage(message: Message): void {
+    publishMessage(message.conversationId, message.id);
+    if (message.role === "agent") emit("message.created", message.conversationId, message.id);
+  }
+
+  // pollTelegram runs one poll at a time, so a slow getUpdates cannot overlap the next tick.
   const telegramTimer = setInterval(() => {
-    pollTelegram(store, currentSettings()).catch((error) => {
+    pollTelegram(store, currentSettings(), { onPosted: fanOutAgentMessage }).catch((error) => {
       console.error("[open-support] telegram poll failed", error);
     });
   }, 4000);
@@ -1341,7 +1348,7 @@ export function createApp(config: ServerConfig): SupportApp {
 
       if (path === "/api/dashboard/telegram/poll" && req.method === "POST") {
         if (!requireDashboard(req, res)) return;
-        const handled = await pollTelegram(store, currentSettings());
+        const handled = await pollTelegram(store, currentSettings(), { onPosted: fanOutAgentMessage });
         send(res, 200, { handled });
         return;
       }

@@ -1371,3 +1371,105 @@ test("an AI reply can ask the page for configured actions", async () => {
     await app.close();
   }
 });
+
+test("a telegram reply reaches the visitor socket and fires message.created", async () => {
+  const events: Array<{ type: string; body?: string; role?: string }> = [];
+  const hook = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString()) as {
+        type: string;
+        data: { message?: { body?: string; role?: string } };
+      };
+      events.push({ type: payload.type, body: payload.data.message?.body, role: payload.data.message?.role });
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  const hookPort = await listen(hook);
+  const { app, base } = await start();
+  const originalFetch = globalThis.fetch;
+  let visitor: ReturnType<typeof openSocket> | undefined;
+  try {
+    const login = await fetch(`${base}/api/dashboard/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ adminKey: "admin-test-key" }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    const started = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ visitorName: "Ada" }),
+    });
+    const session = (await started.json()) as { conversation: { id: string }; visitorToken: string };
+    visitor = openSocket(
+      base,
+      `/api/widget/live?conversation=${session.conversation.id}&token=${encodeURIComponent(session.visitorToken)}`,
+    );
+    await visitor.opened;
+    const savedHook = await fetch(`${base}/api/dashboard/webhooks`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ url: `http://127.0.0.1:${hookPort}/hook`, events: ["message.created"] }),
+    });
+    assert.equal(savedHook.status, 201);
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/getUpdates")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 7,
+                message: {
+                  text: "On it",
+                  chat: { id: 42 },
+                  reply_to_message: { text: `Reply to this chat to respond.\n${session.conversation.id}` },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("api.telegram.org")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return originalFetch(input, init);
+    };
+    const telegram = await fetch(`${base}/api/dashboard/telegram`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ enabled: true, botToken: "123:abc", chatId: "42", notifyOn: ["message.created"] }),
+    });
+    assert.equal(telegram.status, 200);
+    const polled = await fetch(`${base}/api/dashboard/telegram/poll`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    assert.equal(polled.status, 200);
+    const pushed = (await Promise.race([
+      visitor.next((event) => event.message?.body === "On it"),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("visitor socket timed out")), 1000)),
+    ])) as { type: string; message: { body: string; agentName?: string } };
+    assert.equal(pushed.type, "message");
+    assert.equal(pushed.message.body, "On it");
+    const deadline = Date.now() + 1000;
+    const ready = () => events.some((event) => event.type === "message.created" && event.body === "On it" && event.role === "agent");
+    while (Date.now() < deadline && !ready()) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(ready(), true);
+    const thread = await fetch(`${base}/api/conversations/${session.conversation.id}`, { headers: { cookie } });
+    const stored = (await thread.json()) as { conversation: { messages: Array<{ body: string }> } };
+    assert.equal(stored.conversation.messages.filter((message) => message.body === "On it").length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    visitor?.close();
+    await app.close();
+    await new Promise<void>((resolve, reject) => hook.close((error) => (error ? reject(error) : resolve())));
+  }
+});
