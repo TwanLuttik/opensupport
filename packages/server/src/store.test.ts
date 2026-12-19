@@ -47,6 +47,26 @@ test("visitor messages bump unread and agent replies clear it", () => {
   store.close();
 });
 
+test("an AI reply leaves the question unread until a person answers", () => {
+  const store = memoryStore();
+  const created = store.createConversation({}, "secret");
+  store.addMessage(created.conversation.id, { role: "visitor", body: "Help" });
+  store.addMessage(created.conversation.id, {
+    role: "agent",
+    body: "Ships in 3 days",
+    agentName: "Ada Bot",
+    fromAi: true,
+  });
+  const afterAi = store.getConversation(created.conversation.id);
+  assert.equal(afterAi?.unreadForAgent, 1);
+  assert.equal(afterAi?.agentName, "Ada Bot");
+  store.addMessage(created.conversation.id, { role: "agent", body: "On it", agentName: "Sam" });
+  const afterPerson = store.getConversation(created.conversation.id);
+  assert.equal(afterPerson?.unreadForAgent, 0);
+  assert.equal(afterPerson?.agentName, "Sam");
+  store.close();
+});
+
 test("assigning a conversation records the agent and posts a system line", () => {
   const store = memoryStore();
   const created = store.createConversation({ visitorName: "Ada" }, "secret");

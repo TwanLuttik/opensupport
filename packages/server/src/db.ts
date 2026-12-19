@@ -146,6 +146,11 @@ export interface PostMessageInput {
   actionIds?: number[];
   /** Button label when a visitor message was sent by an action. */
   actionLabel?: string;
+  /**
+   * Set when the model wrote this agent message. The visitor sees it, but the
+   * desk has not read the question, so the unread count stays put.
+   */
+  fromAi?: boolean;
 }
 
 function nowIso(): string {
@@ -534,14 +539,23 @@ export class SupportStore {
         input.actionLabel?.trim() || null,
       );
     const unreadDelta = input.role === "visitor" ? 1 : 0;
-    // Only a real agent reply counts as handling the ticket. A system note
-    // (such as "Sam joined") must not clear the waiting state on its own.
-    const clearUnread = input.role === "agent" ? 0 : null;
-    if (clearUnread === 0) {
+    // A person's reply marks the ticket handled. A system note ("Sam joined")
+    // and an AI reply do not: the model line is still an agent message so the
+    // visitor can see it, but nobody on the desk has read the question.
+    const clearsUnread = input.role === "agent" && input.fromAi !== true;
+    if (clearsUnread) {
       this.db
         .prepare(
           `UPDATE conversations
            SET updated_at = ?, last_message_at = ?, unread_for_agent = 0, agent_name = COALESCE(?, agent_name)
+           WHERE id = ?`,
+        )
+        .run(createdAt, createdAt, input.agentName ?? null, conversationId);
+    } else if (input.role === "agent") {
+      this.db
+        .prepare(
+          `UPDATE conversations
+           SET updated_at = ?, last_message_at = ?, agent_name = COALESCE(?, agent_name)
            WHERE id = ?`,
         )
         .run(createdAt, createdAt, input.agentName ?? null, conversationId);

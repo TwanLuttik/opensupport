@@ -1733,3 +1733,226 @@ async function finishTextUpload(
   assert.equal(finished.status, 201);
   return ((await finished.json()) as { attachment: { id: string } }).attachment;
 }
+
+async function dashboardCookie(base: string): Promise<string> {
+  const login = await fetch(`${base}/api/dashboard/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ adminKey: "admin-test-key" }),
+  });
+  const cookie = login.headers.get("set-cookie")?.split(";")[0];
+  assert.ok(cookie);
+  return cookie;
+}
+
+async function enableAi(base: string, cookie: string, ai: Record<string, unknown> = {}): Promise<void> {
+  const saved = await fetch(`${base}/api/dashboard/ai`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ enabled: true, model: "gpt-4o-mini", agentName: "Ada Bot", apiKey: "sk-test", ...ai }),
+  });
+  assert.equal(saved.status, 200);
+}
+
+async function openAiConversation(base: string, visitorName: string) {
+  const started = await fetch(`${base}/api/widget/conversations`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ visitorName, handler: "ai" }),
+  });
+  assert.equal(started.status, 201);
+  const session = (await started.json()) as { conversation: { id: string }; visitorToken: string };
+  const posted = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-visitor-token": session.visitorToken },
+    body: JSON.stringify({ body: "What is your refund window?" }),
+  });
+  assert.equal(posted.status, 201);
+  return session;
+}
+
+function askAi(base: string, session: { conversation: { id: string }; visitorToken: string }) {
+  return fetch(`${base}/api/widget/conversations/${session.conversation.id}/ai`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-visitor-token": session.visitorToken },
+    body: "{}",
+  });
+}
+
+async function aiUsage(base: string, cookie: string) {
+  const response = await fetch(`${base}/api/dashboard/ai/usage`, { headers: { cookie } });
+  assert.equal(response.status, 200);
+  return (
+    (await response.json()) as {
+      usage: { replies: number; promptTokens: number };
+    }
+  ).usage;
+}
+
+async function deskConversation(base: string, cookie: string, id: string) {
+  const response = await fetch(`${base}/api/conversations/${id}`, { headers: { cookie } });
+  assert.equal(response.status, 200);
+  return (
+    (await response.json()) as {
+      conversation: { unreadForAgent: number; messages: Array<{ role: string; body: string; id: string }> };
+    }
+  ).conversation;
+}
+
+test("two overlapping AI calls share one model reply", async () => {
+  const { app, base } = await start();
+  let calls = 0;
+  let release: (reply: { body: string; promptTokens: number; completionTokens: number }) => void = () => {};
+  const gate = new Promise<{ body: string; promptTokens: number; completionTokens: number }>((resolve) => {
+    release = resolve;
+  });
+  let markEntered: () => void = () => {};
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  setOpenAiCompleter(async () => {
+    calls += 1;
+    markEntered();
+    return gate;
+  });
+  let first: Promise<Response> | undefined;
+  let second: Promise<Response> | undefined;
+  try {
+    const cookie = await dashboardCookie(base);
+    await enableAi(base, cookie);
+    const session = await openAiConversation(base, "Ada");
+    first = askAi(base, session);
+    await Promise.race([
+      entered,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("model was not called")), 2000)),
+    ]);
+    second = askAi(base, session);
+    const deadline = Date.now() + 800;
+    while (Date.now() < deadline && calls < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const seen = calls;
+    release({ body: "Only once", promptTokens: 11, completionTokens: 3 });
+    const [left, right] = await Promise.all([first, second]);
+    assert.equal(seen, 1);
+    assert.ok(left.status === 200 || left.status === 201);
+    assert.ok(right.status === 200 || right.status === 201);
+    const leftBody = (await left.json()) as { message: { id: string; body: string } };
+    const rightBody = (await right.json()) as { message: { id: string; body: string } };
+    assert.equal(leftBody.message.body, "Only once");
+    assert.equal(rightBody.message.id, leftBody.message.id);
+    assert.equal((await aiUsage(base, cookie)).replies, 1);
+    const stored = await deskConversation(base, cookie, session.conversation.id);
+    assert.equal(stored.messages.filter((message) => message.role === "agent" && message.body === "Only once").length, 1);
+  } finally {
+    release({ body: "Only once", promptTokens: 11, completionTokens: 3 });
+    await Promise.allSettled([first, second].filter((pending): pending is Promise<Response> => Boolean(pending)));
+    setOpenAiCompleter(null);
+    await app.close();
+  }
+});
+
+test("an agent who joins during the model call keeps the AI reply out", async () => {
+  const { app, base } = await start();
+  let calls = 0;
+  let release: (reply: { body: string; promptTokens: number; completionTokens: number }) => void = () => {};
+  const gate = new Promise<{ body: string; promptTokens: number; completionTokens: number }>((resolve) => {
+    release = resolve;
+  });
+  let markEntered: () => void = () => {};
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  setOpenAiCompleter(async () => {
+    calls += 1;
+    markEntered();
+    return gate;
+  });
+  try {
+    const cookie = await dashboardCookie(base);
+    await enableAi(base, cookie);
+    const session = await openAiConversation(base, "Ada");
+    const pending = askAi(base, session);
+    await Promise.race([
+      entered,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("model was not called")), 2000)),
+    ]);
+    const claimed = await fetch(`${base}/api/conversations/${session.conversation.id}/assign`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ agentName: "Sam" }),
+    });
+    assert.equal(claimed.status, 200);
+    release({ body: "From the model", promptTokens: 9, completionTokens: 4 });
+    const reply = await pending;
+    assert.equal(reply.status, 409);
+    assert.match(((await reply.json()) as { error: string }).error, /joined/);
+    assert.equal(calls, 1);
+    assert.equal((await aiUsage(base, cookie)).replies, 0);
+    const stored = await deskConversation(base, cookie, session.conversation.id);
+    assert.equal(stored.messages.some((message) => message.body === "From the model"), false);
+    assert.equal(stored.unreadForAgent, 1);
+  } finally {
+    release({ body: "From the model", promptTokens: 9, completionTokens: 4 });
+    setOpenAiCompleter(null);
+    await app.close();
+  }
+});
+
+test("an AI reply leaves the question unread until a person answers", async () => {
+  const { app, base } = await start();
+  setOpenAiCompleter(async () => ({ body: "Refunds last 30 days.", promptTokens: 8, completionTokens: 4 }));
+  try {
+    const cookie = await dashboardCookie(base);
+    await enableAi(base, cookie);
+    const session = await openAiConversation(base, "Ada");
+    const reply = await askAi(base, session);
+    assert.equal(reply.status, 201);
+    const before = await deskConversation(base, cookie, session.conversation.id);
+    assert.equal(before.unreadForAgent, 1);
+    assert.equal(before.messages.some((message) => message.role === "agent" && message.body === "Refunds last 30 days."), true);
+
+    const claimed = await fetch(`${base}/api/conversations/${session.conversation.id}/assign`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ agentName: "Sam" }),
+    });
+    assert.equal(claimed.status, 200);
+    const human = await fetch(`${base}/api/conversations/${session.conversation.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ body: "On it", agentName: "Sam" }),
+    });
+    assert.equal(human.status, 201);
+    const after = await deskConversation(base, cookie, session.conversation.id);
+    assert.equal(after.unreadForAgent, 0);
+  } finally {
+    setOpenAiCompleter(null);
+    await app.close();
+  }
+});
+
+test("AI rate limits follow the conversation, not the shared socket address", async () => {
+  const { app, base } = await start();
+  setOpenAiCompleter(async () => ({ body: "Yes", promptTokens: 2, completionTokens: 1 }));
+  try {
+    const cookie = await dashboardCookie(base);
+    await enableAi(base, cookie, { rateLimitEnabled: true, rateLimit: 1 });
+    const first = await openAiConversation(base, "Ada");
+    const second = await openAiConversation(base, "Grace");
+    assert.equal((await askAi(base, first)).status, 201);
+    assert.equal((await askAi(base, second)).status, 201);
+    const posted = await fetch(`${base}/api/widget/conversations/${first.conversation.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-visitor-token": first.visitorToken },
+      body: JSON.stringify({ body: "And shipping?" }),
+    });
+    assert.equal(posted.status, 201);
+    const blocked = await askAi(base, first);
+    assert.equal(blocked.status, 429);
+    assert.match(((await blocked.json()) as { error: string }).error, /Too many questions/);
+  } finally {
+    setOpenAiCompleter(null);
+    await app.close();
+  }
+});

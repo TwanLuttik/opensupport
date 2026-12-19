@@ -7,7 +7,7 @@ import { createApiToken, newId, newSecret, parseApiToken, safeEqual, sha256 } fr
 import { SupportStore } from "./db.js";
 import { checkTelegram, deliverEvent, pollTelegram, type NotifyPayload } from "./notify.js";
 import { OPENAI_SECRET_KEY, buildAiMessages, isOpenAiModel, normalizeAiActions, runOpenAi, splitAiActions } from "./ai.js";
-import { SlidingWindow, clientAddress } from "./ratelimit.js";
+import { SlidingWindow, clientAddress, takeAiAllowance } from "./ratelimit.js";
 import { aiActionSchema, hoursSchema, isOpenNow, normalizeWidget, settingsSchema, toSettingsView, widgetSchema } from "./settings.js";
 import { DASHBOARD_PAGES, dashboardFile, dashboardMissingHtml } from "./dashboard.js";
 import type { Account, Attachment, Message, ServerSettings, WebhookEndpoint, WebhookEvent } from "./types.js";
@@ -275,6 +275,7 @@ export function createApp(config: ServerConfig): SupportApp {
   const uploadLimits = new SlidingWindow(UPLOAD_START_WINDOW_MS);
   const conversationLimits = new SlidingWindow();
   const loginLimits = new SlidingWindow();
+  const aiFlights = new Map<string, Promise<AiReplyResult>>();
   const live = new LiveHub();
 
   let generatedAdminKey: string | undefined;
@@ -553,6 +554,83 @@ export function createApp(config: ServerConfig): SupportApp {
   }, 4000);
   telegramTimer.unref?.();
 
+  async function createAiReply(conversationId: string, address: string): Promise<AiReplyResult> {
+    const conversation = store.getConversation(conversationId);
+    if (!conversation) return { status: 404, body: { error: "Conversation not found" } };
+    if (conversation.status === "closed") return { status: 400, body: { error: "Conversation is closed" } };
+    if (conversation.metadata.handler !== "ai") {
+      return { status: 409, body: { error: "This conversation is with a person" } };
+    }
+    if (conversation.assigneeId || conversation.assigneeName) {
+      return { status: 409, body: { error: "An agent has joined this conversation" } };
+    }
+    const settings = currentSettings();
+    const apiKey = store.getSecret(OPENAI_SECRET_KEY);
+    if (!settings.ai.enabled || !apiKey) return { status: 409, body: { error: "The AI agent is not available" } };
+    const transcript = store.listMessages(conversation.id).messages;
+    const latestVisitor = [...transcript].reverse().find((message) => message.role === "visitor");
+    if (!latestVisitor) return { status: 400, body: { error: "Write a message first" } };
+    const last = transcript.at(-1);
+    if (last?.role === "agent") return { status: 200, body: { message: last } };
+    if (settings.ai.rateLimitEnabled) {
+      const decision = takeAiAllowance(aiLimits, {
+        conversationId: conversation.id,
+        address,
+        limit: settings.ai.rateLimit,
+      });
+      if (!decision.allowed) {
+        return {
+          status: 429,
+          body: { error: "Too many questions. Try again in a few minutes." },
+          headers: { "retry-after": String(decision.retryAfterSeconds) },
+        };
+      }
+    }
+    try {
+      const reply = await runOpenAi(
+        {
+          apiKey,
+          model: settings.ai.model,
+          messages: buildAiMessages(settings.ai, transcript),
+        },
+        fetch,
+      );
+      const parsed = splitAiActions(reply.body, settings.ai.actions);
+      if (!parsed.body && parsed.actionIds.length === 0) {
+        return { status: 502, body: { error: "The model returned an empty reply" } };
+      }
+      const current = store.getConversation(conversation.id);
+      if (!current) return { status: 404, body: { error: "Conversation not found" } };
+      if (current.assigneeId || current.assigneeName) {
+        return { status: 409, body: { error: "An agent has joined this conversation" } };
+      }
+      if (current.metadata.handler !== "ai") {
+        return { status: 409, body: { error: "This conversation is with a person" } };
+      }
+      if (current.status === "closed") return { status: 400, body: { error: "Conversation is closed" } };
+      const message = store.addMessage(conversation.id, {
+        role: "agent",
+        body: parsed.body,
+        agentName: settings.ai.agentName,
+        actionIds: parsed.actionIds,
+        fromAi: true,
+      });
+      store.recordAiUsage({
+        conversationId: conversation.id,
+        model: settings.ai.model,
+        promptTokens: reply.promptTokens ?? 0,
+        completionTokens: reply.completionTokens ?? 0,
+      });
+      publishMessage(conversation.id, message.id);
+      return { status: 201, body: { message: forVisitorMessage(message) } };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The AI agent could not reply";
+      const status =
+        typeof error === "object" && error && "statusCode" in error ? Number((error as { statusCode: number }).statusCode) : 502;
+      return { status: status >= 400 && status < 600 ? status : 502, body: { error: message } };
+    }
+  }
+
   const server = createServer(async (req, res) => {
     try {
       if (!applyCors(req, res, corsOrigin())) return;
@@ -766,77 +844,8 @@ export function createApp(config: ServerConfig): SupportApp {
       if (widgetAi && req.method === "POST") {
         const conversation = authorizeVisitor(store, widgetAi[1]!, visitorToken(req), res);
         if (!conversation) return;
-        if (conversation.status === "closed") {
-          send(res, 400, { error: "Conversation is closed" });
-          return;
-        }
-        if (conversation.metadata.handler !== "ai") {
-          send(res, 409, { error: "This conversation is with a person" });
-          return;
-        }
-        if (conversation.assigneeId || conversation.assigneeName) {
-          send(res, 409, { error: "An agent has joined this conversation" });
-          return;
-        }
-        const settings = currentSettings();
-        const apiKey = store.getSecret(OPENAI_SECRET_KEY);
-        if (!settings.ai.enabled || !apiKey) {
-          send(res, 409, { error: "The AI agent is not available" });
-          return;
-        }
-        const transcript = store.listMessages(conversation.id).messages;
-        const latestVisitor = [...transcript].reverse().find((message) => message.role === "visitor");
-        if (!latestVisitor) {
-          send(res, 400, { error: "Write a message first" });
-          return;
-        }
-        const last = transcript.at(-1);
-        if (last?.role === "agent") {
-          send(res, 200, { message: last });
-          return;
-        }
-        if (settings.ai.rateLimitEnabled) {
-          const decision = aiLimits.take(clientAddress(req), settings.ai.rateLimit);
-          if (!decision.allowed) {
-            send(res, 429, { error: "Too many questions. Try again in a few minutes." }, {
-              "retry-after": String(decision.retryAfterSeconds),
-            });
-            return;
-          }
-        }
-        try {
-          const reply = await runOpenAi(
-            {
-              apiKey,
-              model: settings.ai.model,
-              messages: buildAiMessages(settings.ai, transcript),
-            },
-            fetch,
-          );
-          const parsed = splitAiActions(reply.body, settings.ai.actions);
-          if (!parsed.body && parsed.actionIds.length === 0) {
-            send(res, 502, { error: "The model returned an empty reply" });
-            return;
-          }
-          const message = store.addMessage(conversation.id, {
-            role: "agent",
-            body: parsed.body,
-            agentName: settings.ai.agentName,
-            actionIds: parsed.actionIds,
-          });
-          store.recordAiUsage({
-            conversationId: conversation.id,
-            model: settings.ai.model,
-            promptTokens: reply.promptTokens ?? 0,
-            completionTokens: reply.completionTokens ?? 0,
-          });
-          publishMessage(conversation.id, message.id);
-          send(res, 201, { message: forVisitorMessage(message) });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "The AI agent could not reply";
-          const status = typeof error === "object" && error && "statusCode" in error ? Number((error as { statusCode: number }).statusCode) : 502;
-          send(res, status >= 400 && status < 600 ? status : 502, { error: message });
-        }
+        const outcome = await singleFlight(aiFlights, conversation.id, () => createAiReply(conversation.id, clientAddress(req)));
+        send(res, outcome.status, outcome.body, outcome.headers);
         return;
       }
 
@@ -1870,5 +1879,21 @@ function widgetScript(_config: ServerConfig): string {
 `;
 }
 
+interface AiReplyResult {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+}
+
+/** Runs one AI reply per conversation. A second caller waits for that reply instead of calling the model again. */
+function singleFlight<T>(flights: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
+  const existing = flights.get(key);
+  if (existing) return existing;
+  const flight = run().finally(() => {
+    if (flights.get(key) === flight) flights.delete(key);
+  });
+  flights.set(key, flight);
+  return flight;
+}
 
 
