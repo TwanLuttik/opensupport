@@ -33,3 +33,26 @@ export class SlidingWindow {
 export function clientAddress(req: { socket: { remoteAddress?: string | null } }): string {
   return req.socket.remoteAddress || "unknown";
 }
+
+/**
+ * One TCP address may front every visitor (Railway's proxy). The address cap
+ * is this many times the per-conversation limit, so it only stops one source
+ * from opening endless chats. It is not the visitor's allowance.
+ */
+export const AI_ADDRESS_CAP_MULTIPLIER = 10;
+
+/**
+ * Records one AI reply against the conversation, then a wider per-address backstop.
+ * A second question in the same chat uses the configured limit. A different chat
+ * from the same socket does not share that bucket.
+ */
+export function takeAiAllowance(
+  limits: SlidingWindow,
+  input: { conversationId: string; address: string; limit: number; now?: number },
+): { allowed: boolean; retryAfterSeconds: number } {
+  const now = input.now ?? Date.now();
+  const byConversation = limits.take(`conversation:${input.conversationId}`, input.limit, now);
+  if (!byConversation.allowed) return byConversation;
+  const byAddress = limits.take(`address:${input.address || "unknown"}`, input.limit * AI_ADDRESS_CAP_MULTIPLIER, now);
+  return byAddress.allowed ? { allowed: true, retryAfterSeconds: 0 } : byAddress;
+}
