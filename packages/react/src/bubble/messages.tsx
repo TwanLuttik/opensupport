@@ -30,10 +30,28 @@ export function mergeMessages(
 ): SupportMessage[] {
   const byId = new Map(current.map((message) => [message.id, message]));
   for (const message of incoming) byId.set(message.id, message);
-  return [...byId.values()].sort(
-    (a, b) =>
-      a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
-  );
+  return [...byId.values()].sort(compareMessages);
+}
+
+/**
+ * Seq is the order when both messages have one. Same-timestamp rows are not
+ * sorted by id: those ids are random, so they do not recover insert order.
+ */
+function compareMessages(a: SupportMessage, b: SupportMessage): number {
+  if (typeof a.seq === "number" && typeof b.seq === "number" && a.seq !== b.seq) {
+    return a.seq - b.seq;
+  }
+  return a.createdAt.localeCompare(b.createdAt);
+}
+
+/** Highest seq the client has already seen. Undefined when none of the messages carry one. */
+export function latestMessageSeq(messages: SupportMessage[]): number | undefined {
+  let latest: number | undefined;
+  for (const message of messages) {
+    if (typeof message.seq !== "number" || !Number.isFinite(message.seq)) continue;
+    if (latest === undefined || message.seq > latest) latest = message.seq;
+  }
+  return latest;
 }
 
 export function TypingIndicator({ name }: { name: string }) {

@@ -173,6 +173,27 @@ test("pages messages in chronological order", () => {
   store.close();
 });
 
+test("polling after a message seq returns a later message with the same timestamp", () => {
+  const store = memoryStore();
+  const created = store.createConversation({}, "secret");
+  const first = store.addMessage(created.conversation.id, { role: "visitor", body: "first" });
+  const second = store.addMessage(created.conversation.id, { role: "agent", body: "second", agentName: "Sam" });
+  const stamp = "2026-04-16T12:00:00.000Z";
+  store.db.prepare("UPDATE messages SET created_at = ? WHERE conversation_id = ?").run(stamp, created.conversation.id);
+  const firstSeq = Number((store.db.prepare("SELECT seq FROM messages WHERE id = ?").get(first.id) as { seq: number }).seq);
+  const secondSeq = Number((store.db.prepare("SELECT seq FROM messages WHERE id = ?").get(second.id) as { seq: number }).seq);
+  assert.ok(secondSeq > firstSeq);
+  const polled = store.listMessages(created.conversation.id, { afterSeq: firstSeq });
+  assert.deepEqual(
+    polled.messages.map((message) => message.body),
+    ["second"],
+  );
+  assert.equal(polled.messages[0]?.id, second.id);
+  assert.equal(polled.messages[0]?.seq, secondSeq);
+  assert.equal(polled.messages[0]?.createdAt, stamp);
+  store.close();
+});
+
 test("account passwords authenticate and a disabled account cannot", () => {
   const store = memoryStore();
   const account = store.createAccount({ email: "Ada@Example.com", name: "Ada", role: "admin", password: "correct horse" });

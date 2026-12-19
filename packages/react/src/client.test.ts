@@ -147,6 +147,20 @@ test("client surfaces server errors", async () => {
   await assert.rejects(() => client.getConfig(), /Origin not allowed/);
 });
 
+test("getThread polls with the message seq, not a timestamp", async () => {
+  let url = "";
+  let token = "";
+  const fetchImpl: typeof fetch = async (input, init) => {
+    url = String(input);
+    token = new Headers(init?.headers).get("x-visitor-token") ?? "";
+    return new Response(JSON.stringify({ conversation: { id: "cnv_1" }, messages: [] }), { status: 200 });
+  };
+  const client = createClient("http://localhost:8787", fetchImpl);
+  await client.getThread({ conversationId: "cnv_1", visitorToken: "secret" }, 7);
+  assert.equal(url, "http://localhost:8787/api/widget/conversations/cnv_1?afterSeq=7");
+  assert.equal(token, "secret");
+});
+
 test("an expired visitor session is distinguishable from a wrong token", async () => {
   const fetchImpl: typeof fetch = async () =>
     new Response(JSON.stringify({ error: "This conversation is no longer available", code: "visitor_session_expired" }), { status: 401 });

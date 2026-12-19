@@ -202,6 +202,7 @@ function rowToMessage(row: Record<string, unknown>): Message {
     body: String(row.body),
     attachments: JSON.parse(String(row.attachments_json ?? "[]")) as Attachment[],
     createdAt: String(row.created_at),
+    seq: Number(row.seq ?? 0),
     agentName: row.agent_name ? String(row.agent_name) : undefined,
     actionIds: parseActionIds(row.action_ids_json),
     actionLabel: row.action_label ? String(row.action_label) : undefined,
@@ -467,17 +468,23 @@ export class SupportStore {
 
   /**
    * Messages in chronological order.
-   * `after` is an ISO timestamp and returns only newer rows (used by the widget poll).
+   * `afterSeq` is a message seq and returns every later row, including one that
+   * shares a timestamp with the message the client already has. The widget poll
+   * uses this. A timestamp cannot tell those rows apart.
+   * `after` is an ISO timestamp and returns only newer rows (older polls).
    * `cursor` is `<createdAt>|<seq>` and returns the next page after that message.
    */
   listMessages(
     conversationId: string,
-    options: { after?: string; cursor?: string; limit?: number } | string = {},
+    options: { after?: string; afterSeq?: number; cursor?: string; limit?: number } | string = {},
   ): { messages: Message[]; nextCursor: string | null } {
     const query = typeof options === "string" ? { after: options } : options;
     const params: Array<string | number> = [conversationId];
     const where = ["conversation_id = ?"];
-    if (query.after) {
+    if (query.afterSeq != null && Number.isFinite(query.afterSeq)) {
+      where.push("seq > ?");
+      params.push(query.afterSeq);
+    } else if (query.after) {
       where.push(
         `seq > (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ? AND created_at <= ?)`,
       );

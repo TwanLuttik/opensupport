@@ -1956,3 +1956,35 @@ test("AI rate limits follow the conversation, not the shared socket address", as
     await app.close();
   }
 });
+
+test("widget poll returns a later message that shares the previous message timestamp", async () => {
+  const { app, base } = await start();
+  try {
+    const started = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://shop.example" },
+      body: JSON.stringify({ visitorName: "Ada" }),
+    });
+    assert.equal(started.status, 201);
+    const session = (await started.json()) as { conversation: { id: string }; visitorToken: string };
+    const first = app.store.addMessage(session.conversation.id, { role: "visitor", body: "first" });
+    const second = app.store.addMessage(session.conversation.id, { role: "agent", body: "second", agentName: "Sam" });
+    const stamp = "2026-04-16T12:00:00.000Z";
+    app.store.db.prepare("UPDATE messages SET created_at = ? WHERE id IN (?, ?)").run(stamp, first.id, second.id);
+    const firstSeq = Number((app.store.db.prepare("SELECT seq FROM messages WHERE id = ?").get(first.id) as { seq: number }).seq);
+    const polled = await fetch(`${base}/api/widget/conversations/${session.conversation.id}?afterSeq=${firstSeq}`, {
+      headers: { "x-visitor-token": session.visitorToken, origin: "https://shop.example" },
+    });
+    assert.equal(polled.status, 200);
+    const thread = (await polled.json()) as { messages: Array<{ id: string; body: string; seq: number; createdAt: string }> };
+    assert.deepEqual(
+      thread.messages.map((message) => message.body),
+      ["second"],
+    );
+    assert.equal(thread.messages[0]?.id, second.id);
+    assert.equal(thread.messages[0]?.createdAt, stamp);
+    assert.ok(thread.messages[0] && thread.messages[0].seq > firstSeq);
+  } finally {
+    await app.close();
+  }
+});

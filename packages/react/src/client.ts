@@ -18,7 +18,7 @@ export interface WidgetClient {
     visitorToken: string;
     messages: SupportMessage[];
   }>;
-  getThread(session: StoredSession, after?: string): Promise<{
+  getThread(session: StoredSession, afterSeq?: number): Promise<{
     conversation: SupportConversation;
     messages: SupportMessage[];
   }>;
@@ -66,8 +66,11 @@ export function createClient(serverUrl: string, fetchImpl: typeof fetch = fetch)
         method: "POST",
         body: JSON.stringify(input),
       }),
-    getThread: (session, after) => {
-      const query = after ? `?after=${encodeURIComponent(after)}` : "";
+    getThread: (session, afterSeq) => {
+      const query =
+        typeof afterSeq === "number" && Number.isFinite(afterSeq)
+          ? `?afterSeq=${encodeURIComponent(String(afterSeq))}`
+          : "";
       return request(`/api/widget/conversations/${session.conversationId}${query}`, {
         headers: { "x-visitor-token": session.visitorToken },
       });

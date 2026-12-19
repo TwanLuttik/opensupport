@@ -15,6 +15,8 @@ export interface Message {
   body: string;
   attachments: Attachment[];
   createdAt: string;
+  /** Monotonic insert order. Breaks ties when two messages share a timestamp. */
+  seq: number;
   /** Set once the other side has read this message. Absent until then. */
   readAt?: string;
   /** Present when an integration posted the message. */
