@@ -39,6 +39,13 @@ export function createApiToken(): { id: string; token: string; secretHash: strin
 const PASSWORD_KEYLEN = 32;
 
 /**
+ * Fixed scrypt string that matches no password. Missing emails are checked
+ * against it so that path still pays for scrypt.
+ */
+export const DUMMY_PASSWORD_HASH =
+  "scrypt$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
+
+/**
  * `scrypt$<salt>$<hash>`, both hex. Verification is constant-time on the hash.
  * Cost is intentionally modest so a self-hosted dashboard stays responsive.
  */

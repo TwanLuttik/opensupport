@@ -139,6 +139,8 @@ export function responseTimeLabel(seconds: number): string {
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14;
 const SESSION_COOKIE = "osb_session";
+/** Password guesses one address can spend on one email before sign-in returns 429. */
+export const LOGIN_ATTEMPT_LIMIT = 8;
 
 export interface SupportApp {
   server: ReturnType<typeof createServer>;
@@ -272,6 +274,7 @@ export function createApp(config: ServerConfig): SupportApp {
   const aiLimits = new SlidingWindow();
   const uploadLimits = new SlidingWindow(UPLOAD_START_WINDOW_MS);
   const conversationLimits = new SlidingWindow();
+  const loginLimits = new SlidingWindow();
   const live = new LiveHub();
 
   let generatedAdminKey: string | undefined;
@@ -1018,7 +1021,16 @@ export function createApp(config: ServerConfig): SupportApp {
       if (path === "/api/dashboard/session" && req.method === "POST") {
         const body = await readJson(req, loginSchema);
         if (body.email && body.password) {
-          const account = store.authenticateAccount(body.email, body.password);
+          const email = body.email.trim().toLowerCase();
+          // Keyed by address and email so one client behind a shared proxy cannot lock every account.
+          const decision = loginLimits.take(`${clientAddress(req)}|${email}`, LOGIN_ATTEMPT_LIMIT);
+          if (!decision.allowed) {
+            send(res, 429, { error: "Too many sign-in attempts. Try again in a few minutes." }, {
+              "retry-after": String(decision.retryAfterSeconds),
+            });
+            return;
+          }
+          const account = store.authenticateAccount(email, body.password);
           if (!account) {
             send(res, 401, { error: "Wrong email or password" });
             return;
