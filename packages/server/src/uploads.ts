@@ -10,7 +10,8 @@ import type { Attachment } from "./types.js";
 export const UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024;
 /** Largest file the server will keep. */
 export const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
-const UPLOAD_TTL_MS = 1000 * 60 * 60;
+/** Incomplete sessions and finished files that were never attached live this long. */
+export const UPLOAD_TTL_MS = 1000 * 60 * 60;
 
 export const UPLOAD_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -40,6 +41,12 @@ interface UploadSession {
   received: Set<number>;
   dir: string;
   updatedAt: number;
+}
+
+/** A finished file that no message has claimed yet. Sweep deletes it after the TTL. */
+interface FinishedUpload {
+  filename: string;
+  finishedAt: number;
 }
 
 export interface PreparedUpload {
@@ -120,9 +127,14 @@ export function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
  */
 export class UploadStore {
   private readonly sessions = new Map<string, UploadSession>();
+  private readonly finished = new Map<string, FinishedUpload>();
   private readonly timer: ReturnType<typeof setInterval>;
 
-  constructor(private readonly dir: string) {
+  constructor(
+    private readonly dir: string,
+    /** Ids of unattached files just removed from disk. The caller drops its pending map. */
+    private readonly onExpired?: (ids: string[]) => void,
+  ) {
     mkdirSync(dir, { recursive: true });
     mkdirSync(join(dir, "incoming"), { recursive: true });
     this.timer = setInterval(() => this.sweep(), 60_000);
@@ -184,6 +196,11 @@ export class UploadStore {
     return { received: session.received.size, total: session.chunkCount };
   }
 
+  /** The file was attached to a message, so the sweep must leave it on disk. */
+  keep(id: string): void {
+    this.finished.delete(id);
+  }
+
   finish(id: string, conversationId: string): Attachment {
     const session = this.sessionFor(id, conversationId);
     if (session.received.size !== session.chunkCount) {
@@ -199,6 +216,7 @@ export class UploadStore {
     writeFileSync(target, Buffer.concat(chunks));
     rmSync(session.dir, { recursive: true, force: true });
     this.sessions.delete(id);
+    this.finished.set(session.id, { filename, finishedAt: Date.now() });
     return {
       id: session.id,
       name: session.name,
@@ -216,13 +234,26 @@ export class UploadStore {
     return session;
   }
 
-  private sweep(): void {
-    const cutoff = Date.now() - UPLOAD_TTL_MS;
+  /**
+   * Drops incomplete sessions and finished files that were never attached.
+   * Returns the finished ids removed so the caller can forget pending attachments.
+   */
+  sweep(now = Date.now()): string[] {
+    const cutoff = now - UPLOAD_TTL_MS;
     for (const [id, session] of this.sessions) {
       if (session.updatedAt >= cutoff) continue;
       rmSync(session.dir, { recursive: true, force: true });
       this.sessions.delete(id);
     }
+    const expired: string[] = [];
+    for (const [id, file] of this.finished) {
+      if (file.finishedAt >= cutoff) continue;
+      rmSync(join(this.dir, file.filename), { force: true });
+      this.finished.delete(id);
+      expired.push(id);
+    }
+    if (expired.length > 0) this.onExpired?.(expired);
+    return expired;
   }
 }
 

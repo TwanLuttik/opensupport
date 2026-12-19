@@ -1473,3 +1473,163 @@ test("a telegram reply reaches the visitor socket and fires message.created", as
     await new Promise<void>((resolve, reject) => hook.close((error) => (error ? reject(error) : resolve())));
   }
 });
+
+test("a visitor cannot start unlimited uploads, but an upload already started can finish", async () => {
+  const { app, base } = await start();
+  try {
+    const started = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ visitorName: "Ada" }),
+    });
+    const session = (await started.json()) as { conversation: { id: string }; visitorToken: string };
+    const begin = () =>
+      fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+        method: "POST",
+        headers: {
+          "x-visitor-token": session.visitorToken,
+          "x-filename": "note.txt",
+          "x-file-type": "text/plain",
+          "x-file-size": "4",
+        },
+      });
+    const first = await begin();
+    assert.equal(first.status, 201);
+    const uploadId = ((await first.json()) as { uploadId: string }).uploadId;
+    for (let i = 0; i < 29; i++) {
+      const response = await begin();
+      assert.equal(response.status, 201);
+    }
+    const blocked = await begin();
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("retry-after")) > 0);
+
+    const chunk = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+      method: "PUT",
+      headers: {
+        "x-visitor-token": session.visitorToken,
+        "content-type": "application/octet-stream",
+        "x-upload-id": uploadId,
+        "x-chunk-index": "0",
+      },
+      body: Buffer.from("abcd"),
+    });
+    assert.equal(chunk.status, 200);
+    const finished = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+      method: "POST",
+      headers: { "x-visitor-token": session.visitorToken, "x-upload-id": uploadId },
+    });
+    assert.equal(finished.status, 201);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a visitor cannot open unlimited conversations", async () => {
+  const { app, base } = await start();
+  try {
+    for (let i = 0; i < 20; i++) {
+      const response = await fetch(`${base}/api/widget/conversations`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(response.status, 201);
+    }
+    const blocked = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("retry-after")) > 0);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a rejected message does not consume a finished upload", async () => {
+  const { app, base } = await start();
+  try {
+    const started = await fetch(`${base}/api/widget/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ visitorName: "Ada" }),
+    });
+    const session = (await started.json()) as { conversation: { id: string }; visitorToken: string };
+    const attachment = await finishTextUpload(base, session, "note.txt", "abcd");
+
+    const missing = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-visitor-token": session.visitorToken },
+      body: JSON.stringify({ body: "see file", attachmentIds: [attachment.id, "0".repeat(24)] }),
+    });
+    assert.equal(missing.status, 400);
+
+    const closed = await fetch(`${base}/api/conversations/${session.conversation.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: "Bearer admin-test-key" },
+      body: JSON.stringify({ status: "closed" }),
+    });
+    assert.equal(closed.status, 200);
+    const rejected = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-visitor-token": session.visitorToken },
+      body: JSON.stringify({ body: "too late", attachmentIds: [attachment.id] }),
+    });
+    assert.equal(rejected.status, 400);
+
+    const reopened = await fetch(`${base}/api/conversations/${session.conversation.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: "Bearer admin-test-key" },
+      body: JSON.stringify({ status: "open" }),
+    });
+    assert.equal(reopened.status, 200);
+    const posted = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-visitor-token": session.visitorToken },
+      body: JSON.stringify({ body: "still here", attachmentIds: [attachment.id] }),
+    });
+    assert.equal(posted.status, 201);
+    const saved = (await posted.json()) as { message: { attachments: Array<{ id: string }> } };
+    assert.equal(saved.message.attachments[0]?.id, attachment.id);
+  } finally {
+    await app.close();
+  }
+});
+
+async function finishTextUpload(
+  base: string,
+  session: { conversation: { id: string }; visitorToken: string },
+  name: string,
+  text: string,
+): Promise<{ id: string }> {
+  const begun = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+    method: "POST",
+    headers: {
+      "x-visitor-token": session.visitorToken,
+      "x-filename": name,
+      "x-file-type": "text/plain",
+      "x-file-size": String(Buffer.byteLength(text)),
+    },
+  });
+  assert.equal(begun.status, 201);
+  const uploadId = ((await begun.json()) as { uploadId: string }).uploadId;
+  const chunk = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+    method: "PUT",
+    headers: {
+      "x-visitor-token": session.visitorToken,
+      "content-type": "application/octet-stream",
+      "x-upload-id": uploadId,
+      "x-chunk-index": "0",
+    },
+    body: Buffer.from(text),
+  });
+  assert.equal(chunk.status, 200);
+  const finished = await fetch(`${base}/api/widget/conversations/${session.conversation.id}/uploads`, {
+    method: "POST",
+    headers: { "x-visitor-token": session.visitorToken, "x-upload-id": uploadId },
+  });
+  assert.equal(finished.status, 201);
+  return ((await finished.json()) as { attachment: { id: string } }).attachment;
+}

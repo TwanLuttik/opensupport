@@ -16,6 +16,11 @@ import { acceptWebSocket, LiveHub, type LiveEvent } from "./live.js";
 import type { WebSocket } from "ws";
 
 const MAX_BODY = 1024 * 1024;
+/** New upload sessions one address may start per hour, so unattached files cannot outrun the sweep. */
+const UPLOAD_STARTS_PER_VISITOR = 30;
+const UPLOAD_START_WINDOW_MS = 60 * 60 * 1000;
+/** New widget conversations one address may open per 10 minutes. */
+const CONVERSATION_STARTS_PER_VISITOR = 20;
 
 const startSchema = z.object({
   visitorName: z.string().trim().min(1).max(80).optional(),
@@ -260,9 +265,13 @@ const agentMessageSchema = z.object({
 export function createApp(config: ServerConfig): SupportApp {
   const store = new SupportStore(config.databasePath);
   mkdirSync(config.uploadDir, { recursive: true });
-  const uploads = new UploadStore(config.uploadDir);
   const pendingAttachments = new Map<string, { conversationId: string; attachment: Attachment }>();
+  const uploads = new UploadStore(config.uploadDir, (ids) => {
+    for (const id of ids) pendingAttachments.delete(id);
+  });
   const aiLimits = new SlidingWindow();
+  const uploadLimits = new SlidingWindow(UPLOAD_START_WINDOW_MS);
+  const conversationLimits = new SlidingWindow();
   const live = new LiveHub();
 
   let generatedAdminKey: string | undefined;
@@ -636,6 +645,13 @@ export function createApp(config: ServerConfig): SupportApp {
           }
         }
         if (offline) metadata.offline = "true";
+        const conversationLimit = conversationLimits.take(clientAddress(req), CONVERSATION_STARTS_PER_VISITOR);
+        if (!conversationLimit.allowed) {
+          send(res, 429, { error: "Too many conversations. Try again later." }, {
+            "retry-after": String(conversationLimit.retryAfterSeconds),
+          });
+          return;
+        }
         const created = store.createConversation(
           {
             visitorName,
@@ -720,12 +736,15 @@ export function createApp(config: ServerConfig): SupportApp {
         if (!conversation) return;
         const body = await readJson(req, messageSchema);
         try {
+          const text = messageBody(body.body, body.attachmentIds);
+          const attachments = takeAttachments(pendingAttachments, conversation.id, body.attachmentIds);
           const message = store.addMessage(conversation.id, {
             role: "visitor",
-            body: messageBody(body.body, body.attachmentIds),
-            attachments: takeAttachments(pendingAttachments, conversation.id, body.attachmentIds),
+            body: text,
+            attachments,
             actionLabel: body.actionLabel,
           });
+          commitAttachments(uploads, pendingAttachments, attachments);
           emit("message.created", conversation.id, message.id);
           publishMessage(conversation.id, message.id);
           send(res, 201, { message: forVisitorMessage(message) });
@@ -918,7 +937,9 @@ export function createApp(config: ServerConfig): SupportApp {
       if (widgetUpload && (req.method === "POST" || req.method === "PUT")) {
         const conversation = authorizeVisitor(store, widgetUpload[1]!, visitorToken(req), res);
         if (!conversation) return;
-        await handleUpload(req, res, uploads, pendingAttachments, conversation.id);
+        await handleUpload(req, res, uploads, pendingAttachments, conversation.id, () =>
+          uploadLimits.take(clientAddress(req), UPLOAD_STARTS_PER_VISITOR),
+        );
         return;
       }
 
@@ -1565,12 +1586,15 @@ export function createApp(config: ServerConfig): SupportApp {
         }
         const body = await readJson(req, agentMessageSchema);
         try {
+          const text = messageBody(body.body, body.attachmentIds);
+          const attachments = takeAttachments(pendingAttachments, conversationId, body.attachmentIds);
           const message = store.addMessage(conversationId, {
             role: "agent",
-            body: messageBody(body.body, body.attachmentIds),
+            body: text,
             agentName: body.agentName,
-            attachments: takeAttachments(pendingAttachments, conversationId, body.attachmentIds),
+            attachments,
           });
+          commitAttachments(uploads, pendingAttachments, attachments);
           publishMessage(conversationId, message.id);
           send(res, 201, { message });
         } catch (error) {
@@ -1738,11 +1762,19 @@ async function handleUpload(
   uploads: UploadStore,
   pending: Map<string, { conversationId: string; attachment: Attachment }>,
   conversationId: string,
+  limitStarts?: () => { allowed: boolean; retryAfterSeconds: number },
 ): Promise<void> {
   const uploadId = headerValue(req, "x-upload-id");
   if (!uploadId) {
     const size = Number(headerValue(req, "x-file-size"));
     const file = prepareUpload(headerValue(req, "x-filename") || "attachment", headerValue(req, "x-file-type"), size);
+    const decision = limitStarts?.();
+    if (decision && !decision.allowed) {
+      send(res, 429, { error: "Too many uploads. Try again later." }, {
+        "retry-after": String(decision.retryAfterSeconds),
+      });
+      return;
+    }
     const started = uploads.begin(conversationId, file);
     send(res, 201, { uploadId: started.id, chunkSize: started.chunkSize, chunkCount: started.chunkCount });
     return;
@@ -1765,15 +1797,27 @@ function takeAttachments(
   ids: string[] | undefined,
 ): Attachment[] {
   if (!ids?.length) return [];
+  const seen = new Set<string>();
   return ids.map((id) => {
     const held = pending.get(id);
-    if (!held || held.conversationId !== conversationId) {
+    if (seen.has(id) || !held || held.conversationId !== conversationId) {
       throw Object.assign(new Error("Attachment not found"), { statusCode: 400 });
     }
-    const parsed = attachmentSchema.parse(held.attachment);
-    pending.delete(id);
-    return parsed;
+    seen.add(id);
+    return attachmentSchema.parse(held.attachment);
   });
+}
+
+/** The message is stored, so these files are no longer unattached. */
+function commitAttachments(
+  uploads: UploadStore,
+  pending: Map<string, { conversationId: string; attachment: Attachment }>,
+  attachments: Attachment[],
+): void {
+  for (const attachment of attachments) {
+    pending.delete(attachment.id);
+    uploads.keep(attachment.id);
+  }
 }
 
 function messageBody(body: string | undefined, attachmentIds: string[] | undefined): string {
