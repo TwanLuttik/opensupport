@@ -15,7 +15,7 @@ import {
 import { capturePage } from "./screenshot.js";
 import { BubbleView } from "./bubble/view.js";
 import { absoluteUrl, bubbleColors, currentLocation, mix, nextBasePath, playBoop } from "./bubble/parts.js";
-import { mergeMessages } from "./bubble/messages.js";
+import { latestMessageSeq, mergeMessages } from "./bubble/messages.js";
 import { visitorEmailForStart } from "./offline.js";
 import {
   clearStoredSession,
@@ -367,9 +367,11 @@ export function SupportBubble({
     const timer = window.setInterval(() => {
       const session = sessionRef.current;
       if (!session) return;
-      const last = messages.at(-1)?.createdAt;
+      // Seq, not createdAt. Two inserts in the same millisecond share a timestamp,
+      // and polling with that timestamp drops every row the client has not seen.
+      const afterSeq = latestMessageSeq(messages);
       client
-        .getThread(session, last)
+        .getThread(session, afterSeq)
         .then((thread) => {
           if (thread.messages.length > 0) {
             noteAgents(thread.messages, true);

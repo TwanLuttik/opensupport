@@ -941,9 +941,12 @@ export function createApp(config: ServerConfig): SupportApp {
         const conversation = authorizeVisitor(store, widgetPoll[1]!, visitorToken(req), res);
         if (!conversation) return;
         const after = url.searchParams.get("after") ?? undefined;
+        const afterSeqParam = url.searchParams.get("afterSeq");
+        const afterSeq =
+          afterSeqParam != null && /^\d+$/.test(afterSeqParam) ? Number(afterSeqParam) : undefined;
         send(res, 200, {
           conversation: forVisitorConversation(conversation),
-          messages: store.listMessages(conversation.id, { after }).messages.map((message) => forVisitorMessage(message)),
+          messages: store.listMessages(conversation.id, { after, afterSeq }).messages.map((message) => forVisitorMessage(message)),
         });
         return;
       }
@@ -1345,6 +1348,7 @@ export function createApp(config: ServerConfig): SupportApp {
                 body: "Webhook test from the Open Support dashboard.",
                 attachments: [],
                 createdAt: new Date().toISOString(),
+                seq: 0,
               },
             },
           },

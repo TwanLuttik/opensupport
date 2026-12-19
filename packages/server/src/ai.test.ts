@@ -12,6 +12,7 @@ function message(role: Message["role"], body: string): Message {
     body,
     attachments: [],
     createdAt: "2026-04-16T12:00:00.000Z",
+    seq: 1,
   };
 }
 

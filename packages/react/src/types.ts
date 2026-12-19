@@ -15,6 +15,8 @@ export interface SupportMessage {
   body: string;
   attachments: Attachment[];
   createdAt: string;
+  /** Monotonic insert order. Absent on messages from older servers. */
+  seq?: number;
   /** Set once an agent has read this message. Absent until then. */
   readAt?: string;
   agentName?: string;

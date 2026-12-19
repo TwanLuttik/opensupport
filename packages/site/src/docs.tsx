@@ -171,7 +171,7 @@ await support.send(
           rows: [
             ["getConfig()", "Public title, colors, and copy"],
             ["start({ visitorName, visitorEmail, metadata })", "Create a conversation. Returns the visitor token once"],
-            ["getThread(session, after?)", "Load the thread. after is the createdAt of the last message you have"],
+            ["getThread(session, afterSeq?)", "Load the thread. afterSeq is the seq of the latest message you have"],
             ["send(session, body)", "Post a visitor message"],
             ["askAi(session)", "Ask the model to answer. actionIds lists the page actions that reply requested"],
             ["upload(session, { name, type, bytes }, onProgress?)", "Upload in 5 MB chunks, up to 50 MB"],
