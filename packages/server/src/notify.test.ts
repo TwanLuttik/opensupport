@@ -124,3 +124,93 @@ test("telegram replies quote the conversation id and become agent messages", asy
   assert.equal(store.getSecret("telegram:offset"), "8");
   store.close();
 });
+
+function telegramSettings(): ServerSettings {
+  const settings = defaultSettings(widget, "*");
+  settings.telegram = { enabled: true, botToken: "123:abc", chatId: "42", notifyOn: ["message.created"] };
+  return settings;
+}
+
+function quotedReply(conversationId: string, text: string, updateId: number) {
+  return {
+    update_id: updateId,
+    message: {
+      text,
+      chat: { id: 42 },
+      reply_to_message: { text: `Reply to this chat to respond.\n${conversationId}` },
+    },
+  };
+}
+
+test("a telegram reply to an unassigned conversation is posted and claims the ticket", async () => {
+  const { store, created } = storeWithConversation();
+  store.setSecret("telegram:offset", "0");
+  const posted: string[] = [];
+  const fetchImpl: typeof fetch = async () =>
+    new Response(JSON.stringify({ ok: true, result: [quotedReply(created.conversation.id, "On it", 7)] }), { status: 200 });
+  const handled = await pollTelegram(store, telegramSettings(), {
+    fetchImpl,
+    onPosted: (message) => posted.push(`${message.role}:${message.body}`),
+  });
+  assert.equal(handled, 1);
+  const messages = store.listMessages(created.conversation.id).messages;
+  assert.equal(messages.some((message) => message.role === "system" && message.body === "Telegram joined the conversation"), true);
+  assert.equal(messages.at(-1)?.body, "On it");
+  assert.equal(messages.at(-1)?.agentName, "Telegram");
+  assert.equal(store.getConversation(created.conversation.id)?.assigneeName, "Telegram");
+  assert.deepEqual(posted, ["system:Telegram joined the conversation", "agent:On it"]);
+  assert.equal(store.getSecret("telegram:offset"), "8");
+  store.close();
+});
+
+test("a plain bot-chat message is not acked and does not consume a reply in the same batch", async () => {
+  // Offset advances only through a prefix of updates that were handled or are permanently ignorable.
+  // Permanently ignorable: commands (text starting with /), messages from other chats, and updates with no text.
+  // A plain message in the configured chat cannot be routed, so the offset stays on it.
+  // A quoted reply after that plain message is still posted once. The next poll sees both again and must not duplicate the reply.
+  const { store, created } = storeWithConversation();
+  store.assignConversation(created.conversation.id, { id: null, name: "Sam" });
+  const updates = [
+    { update_id: 3, message: { text: "/start", chat: { id: 42 } } },
+    { update_id: 4, message: { text: "other room", chat: { id: 99 } } },
+    { update_id: 5, message: { text: "just saying hi", chat: { id: 42 } } },
+    quotedReply(created.conversation.id, "On it", 6),
+  ];
+  const fetchImpl: typeof fetch = async (input) => {
+    const offset = Number(new URL(String(input)).searchParams.get("offset") ?? "0");
+    return new Response(JSON.stringify({ ok: true, result: updates.filter((update) => update.update_id >= offset) }), { status: 200 });
+  };
+  const first = await pollTelegram(store, telegramSettings(), { fetchImpl });
+  assert.equal(first, 1);
+  assert.equal(store.getSecret("telegram:offset"), "5");
+  assert.equal(store.listMessages(created.conversation.id).messages.filter((message) => message.body === "On it").length, 1);
+  const second = await pollTelegram(store, telegramSettings(), { fetchImpl });
+  assert.equal(second, 0);
+  assert.equal(store.getSecret("telegram:offset"), "5");
+  assert.equal(store.listMessages(created.conversation.id).messages.filter((message) => message.body === "On it").length, 1);
+  store.close();
+});
+
+test("a second concurrent telegram poll does not post the same reply twice", async () => {
+  const { store, created } = storeWithConversation();
+  store.assignConversation(created.conversation.id, { id: null, name: "Sam" });
+  let started = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const fetchImpl: typeof fetch = async () => {
+    started += 1;
+    if (started === 1) await gate;
+    return new Response(JSON.stringify({ ok: true, result: [quotedReply(created.conversation.id, "On it", 4)] }), { status: 200 });
+  };
+  const settings = telegramSettings();
+  const first = pollTelegram(store, settings, { fetchImpl });
+  const second = pollTelegram(store, settings, { fetchImpl });
+  assert.equal(started, 1);
+  release();
+  const handled = await Promise.all([first, second]);
+  assert.deepEqual(handled, [1, 0]);
+  assert.equal(store.listMessages(created.conversation.id).messages.filter((message) => message.body === "On it").length, 1);
+  store.close();
+});
