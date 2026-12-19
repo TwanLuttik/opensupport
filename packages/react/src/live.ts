@@ -3,15 +3,26 @@ import type { StoredSession } from "./types.js";
 /** How many times a dropped bubble socket tries again before the poll takes over. */
 export const BUBBLE_RECONNECTS = 3;
 
+/**
+ * Turns an http(s) origin into a ws(s) origin. The scheme match has to include
+ * the optional s: replacing only "http" leaves a capital S behind, and
+ * `wsS://` is not a socket URL the browser will open.
+ */
+function socketOrigin(serverUrl: string): string {
+  return serverUrl.replace(/\/+$/, "").replace(/^https?:/i, (scheme) =>
+    scheme.toLowerCase() === "https:" ? "wss:" : "ws:",
+  );
+}
+
 export function widgetSocketUrl(serverUrl: string, session: StoredSession): string {
-  const base = serverUrl.replace(/\/+$/, "").replace(/^http/i, "ws");
+  const base = socketOrigin(serverUrl);
   const token = encodeURIComponent(session.visitorToken);
   return `${base}/api/widget/live?conversation=${encodeURIComponent(session.conversationId)}&token=${token}`;
 }
 
 export function deskSocketUrl(serverUrl = ""): string {
   if (typeof window === "undefined" && !serverUrl) return "";
-  const base = (serverUrl || window.location.origin).replace(/\/+$/, "").replace(/^http/i, "ws");
+  const base = socketOrigin(serverUrl || window.location.origin);
   return `${base}/api/dashboard/live`;
 }
 
