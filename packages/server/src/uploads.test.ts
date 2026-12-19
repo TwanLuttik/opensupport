@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { prepareUpload, signMessageMedia, signUploadPath, UploadStore, uploadGrantValid, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_BYTES } from "./uploads.js";
+import { prepareUpload, signMessageMedia, signUploadPath, UploadStore, uploadGrantValid, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_BYTES, UPLOAD_TTL_MS } from "./uploads.js";
 
 test("a file is stored in 5 MB chunks and assembled on disk", async () => {
   const dir = mkdtempSync(join(tmpdir(), "osb-upload-"));
@@ -62,6 +62,55 @@ test("a signed upload URL expires and does not open a different file", () => {
     now,
   );
   assert.match(message.attachments[0]!.url, /^\/uploads\/abc\.png\?exp=\d+&sig=/);
+});
+
+test("sweep removes a finished upload that was never attached", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "osb-upload-"));
+  const expired: string[] = [];
+  const uploads = new UploadStore(dir, (ids) => expired.push(...ids));
+  const started = uploads.begin("cnv_1", prepareUpload("note.txt", "text/plain", 4));
+  await uploads.writeChunk(started.id, "cnv_1", 0, Buffer.from("abcd"));
+  const attachment = uploads.finish(started.id, "cnv_1");
+  const stored = join(dir, `${attachment.id}.txt`);
+  assert.equal(existsSync(stored), true);
+
+  uploads.sweep(Date.now());
+  assert.equal(existsSync(stored), true, "a fresh upload stays until the TTL");
+
+  uploads.sweep(Date.now() + UPLOAD_TTL_MS + 1);
+  assert.equal(existsSync(stored), false);
+  assert.deepEqual(expired, [attachment.id]);
+  uploads.close();
+});
+
+test("a finished upload that was attached is not deleted by the sweep", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "osb-upload-"));
+  const expired: string[] = [];
+  const uploads = new UploadStore(dir, (ids) => expired.push(...ids));
+  const started = uploads.begin("cnv_1", prepareUpload("kept.txt", "text/plain", 4));
+  await uploads.writeChunk(started.id, "cnv_1", 0, Buffer.from("keep"));
+  const attachment = uploads.finish(started.id, "cnv_1");
+  const stored = join(dir, `${attachment.id}.txt`);
+  uploads.keep(attachment.id);
+  uploads.sweep(Date.now() + UPLOAD_TTL_MS + 1);
+  assert.equal(existsSync(stored), true);
+  assert.equal(readFileSync(stored).toString(), "keep");
+  assert.deepEqual(expired, []);
+  uploads.close();
+});
+
+test("sweep still removes an incomplete upload after the TTL", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "osb-upload-"));
+  const uploads = new UploadStore(dir);
+  const started = uploads.begin("cnv_1", prepareUpload("partial.txt", "text/plain", 4));
+  await uploads.writeChunk(started.id, "cnv_1", 0, Buffer.from("abcd"));
+  const incoming = join(dir, "incoming", started.id);
+  assert.equal(existsSync(incoming), true);
+  uploads.sweep(Date.now());
+  assert.equal(existsSync(incoming), true);
+  uploads.sweep(Date.now() + UPLOAD_TTL_MS + 1);
+  assert.equal(existsSync(incoming), false);
+  uploads.close();
 });
 
 test("a chunk for another conversation is not accepted", async () => {
