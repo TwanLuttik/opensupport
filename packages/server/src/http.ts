@@ -313,6 +313,9 @@ export function createApp(config: ServerConfig): SupportApp {
     if (account?.role === "admin") return true;
     const presented = presentedAdminKey(req);
     if (presented && keysMatch(presented, adminKey)) return true;
+    // Admin-key sign-in is the only path that stores a valid session with no account.
+    const session = readCookie(req, SESSION_COOKIE);
+    if (session && store.dashboardSessionValid(session) && store.dashboardAccountId(session) === null) return true;
     if (!requireDashboard(req, res)) return false;
     send(res, 403, { error: "Admin access required" });
     return false;
