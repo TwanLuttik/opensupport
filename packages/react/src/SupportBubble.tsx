@@ -30,6 +30,7 @@ import {
   sendTyping,
   widgetSocketUrl,
 } from "./live.js";
+import { watchPageReports } from "./page-report.js";
 import { currentRoute, pageAllowed } from "./pages.js";
 import type {
   AiActionHandler,
@@ -282,23 +283,15 @@ export function SupportBubble({
     const session = sessionRef.current;
     if (!hasSession || closed || !session || typeof window === "undefined")
       return;
-    let last = "";
-    const report = () => {
-      const current = sessionRef.current;
-      if (!current) return;
-      const path = window.location.pathname.slice(0, 300) || "/";
-      if (path === last) return;
-      last = path;
-      client.reportPage(current, path).catch(() => undefined);
-    };
-    report();
-    const timer = window.setInterval(report, 1000);
-    window.addEventListener("popstate", report);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("popstate", report);
-    };
-  }, [client, closed, hasSession]);
+    return watchPageReports({
+      basePath,
+      report: (path) => {
+        const current = sessionRef.current;
+        if (!current) return;
+        client.reportPage(current, path).catch(() => undefined);
+      },
+    });
+  }, [basePath, client, closed, hasSession]);
 
   useEffect(() => {
     const session = sessionRef.current;
