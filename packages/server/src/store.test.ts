@@ -4,11 +4,23 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createApiToken, parseApiToken, sha256 } from "./crypto.js";
+import { createApiToken, DUMMY_PASSWORD_HASH, parseApiToken, sha256, verifyPassword } from "./crypto.js";
 import { SupportStore } from "./db.js";
 
 function memoryStore(): SupportStore {
   return new SupportStore(":memory:");
+}
+
+/** Records the hash authenticateAccount hands to the password check. */
+class SpyStore extends SupportStore {
+  constructor(private readonly seen: string[]) {
+    super(":memory:");
+  }
+
+  protected passwordMatches(password: string, stored: string): boolean {
+    this.seen.push(stored);
+    return super.passwordMatches(password, stored);
+  }
 }
 
 test("creates a conversation and resumes it with the visitor token", () => {
@@ -154,6 +166,39 @@ test("account passwords authenticate and a disabled account cannot", () => {
   assert.equal(store.authenticateAccount("ada@example.com", "correct horse"), null);
   assert.equal(store.authenticateAccount("ada@example.com", "new password!")?.id, account.id);
   store.close();
+});
+
+test("an unknown email still verifies a password against the dummy hash", () => {
+  const seen: string[] = [];
+  const store = new SpyStore(seen);
+  try {
+    assert.equal(store.authenticateAccount("nobody@example.com", "correct horse"), null);
+    assert.deepEqual(seen, [DUMMY_PASSWORD_HASH]);
+    const rejected = performance.now();
+    assert.equal(verifyPassword("correct horse", "not-a-hash"), false);
+    const rejectedMs = performance.now() - rejected;
+    const started = performance.now();
+    assert.equal(verifyPassword("correct horse", DUMMY_PASSWORD_HASH), false);
+    assert.ok(performance.now() - started > rejectedMs + 5, "dummy hash must run scrypt");
+  } finally {
+    store.close();
+  }
+});
+
+test("a disabled account still verifies its stored password hash", () => {
+  const seen: string[] = [];
+  const store = new SpyStore(seen);
+  try {
+    const account = store.createAccount({ email: "ada@example.com", name: "Ada", role: "admin", password: "correct horse" });
+    store.setAccountDisabled(account.id, true);
+    seen.length = 0;
+    assert.equal(store.authenticateAccount("ada@example.com", "correct horse"), null);
+    assert.equal(seen.length, 1);
+    assert.notEqual(seen[0], DUMMY_PASSWORD_HASH);
+    assert.equal(verifyPassword("correct horse", seen[0]!), true);
+  } finally {
+    store.close();
+  }
 });
 
 test("staff are online only while someone recent has not stepped away", () => {

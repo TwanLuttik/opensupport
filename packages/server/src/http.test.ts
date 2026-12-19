@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setOpenAiCompleter } from "./ai.js";
 import { loadConfig } from "./config.js";
-import { createApp } from "./http.js";
+import { createApp, LOGIN_ATTEMPT_LIMIT } from "./http.js";
 
 async function listen(server: Server): Promise<number> {
   await new Promise<void>((resolve, reject) => {
@@ -725,6 +725,39 @@ test("an admin-key session can open reviews with the cookie alone", async () => 
     app.store.db.prepare("UPDATE accounts SET disabled_at = ? WHERE id = ?").run(new Date().toISOString(), bea.account.id);
     const disabledReviews = await fetch(`${base}/api/dashboard/reviews`, { headers: { cookie: beaCookie! } });
     assert.equal(disabledReviews.status, 403);
+  } finally {
+    await app.close();
+  }
+});
+
+test("password sign-in is rate limited per address and email", async () => {
+  const { app, base } = await start();
+  try {
+    const setup = await fetch(`${base}/api/dashboard/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "ada@example.com", name: "Ada", password: "correct horse" }),
+    });
+    assert.equal(setup.status, 201);
+
+    const attempt = (email: string) =>
+      fetch(`${base}/api/dashboard/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password: "not-the-password" }),
+      });
+
+    for (let i = 0; i < LOGIN_ATTEMPT_LIMIT; i++) {
+      const response = await attempt("Ada@Example.com");
+      assert.equal(response.status, 401, `attempt ${i + 1}`);
+    }
+    const blocked = await attempt("ada@example.com");
+    assert.equal(blocked.status, 429);
+    assert.match(((await blocked.json()) as { error: string }).error, /Too many/);
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+
+    const other = await attempt("sam@example.com");
+    assert.equal(other.status, 401);
   } finally {
     await app.close();
   }

@@ -18,7 +18,7 @@ import type {
   PublicConfig,
   ServerSettings,
 } from "./types.js";
-import { hashPassword, newId, sha256, verifyPassword } from "./crypto.js";
+import { DUMMY_PASSWORD_HASH, hashPassword, newId, sha256, verifyPassword } from "./crypto.js";
 import { estimateCost } from "./pricing.js";
 import { defaultSettings, normalizeWidget, settingsSchema } from "./settings.js";
 
@@ -976,14 +976,24 @@ export class SupportStore {
     return Number(row.count);
   }
 
-  /** Email and password match an account that has not been disabled. */
+  /**
+   * Email and password match an account that has not been disabled.
+   * A missing or disabled account still runs scrypt, against the stored hash
+   * or a fixed dummy, so the response time does not reveal that the email exists.
+   */
   authenticateAccount(email: string, password: string): Account | null {
     const row = this.db.prepare("SELECT * FROM accounts WHERE email = ? COLLATE NOCASE").get(email.trim()) as
       | Record<string, unknown>
       | undefined;
-    if (!row || row.disabled_at) return null;
-    if (!verifyPassword(password, String(row.password_hash))) return null;
+    const stored = row ? String(row.password_hash) : DUMMY_PASSWORD_HASH;
+    const matches = this.passwordMatches(password, stored);
+    if (!row || row.disabled_at || !matches) return null;
     return this.rowToAccount(row);
+  }
+
+  /** Runs scrypt. Overridden in tests to see which hash was checked. */
+  protected passwordMatches(password: string, stored: string): boolean {
+    return verifyPassword(password, stored);
   }
 
   /** An agent who is online and has touched the desk within this window counts as present. */
